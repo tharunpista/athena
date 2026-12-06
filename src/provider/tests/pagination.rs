@@ -35,19 +35,16 @@ fn request_line(head: &str) -> &str {
 
 #[test]
 fn anthropic_has_more_pages_with_after_id_on_the_second_request() {
-    let first = page(&["claude-b"], ",\"has_more\":true,\"last_id\":\"claude-b\"");
-    let second = page(
-        &["claude-a"],
-        ",\"has_more\":false,\"last_id\":\"claude-a\"",
-    );
+    let first = page(&["model-b"], ",\"has_more\":true,\"last_id\":\"model-b\"");
+    let second = page(&["model-a"], ",\"has_more\":false,\"last_id\":\"model-a\"");
     let (listed, heads) = list("anthropic", vec![first, second]);
     let (ids, note) = listed.unwrap();
     assert_eq!(
         (ids, note),
-        (vec!["claude-a".into(), "claude-b".into()], None)
+        (vec!["model-a".into(), "model-b".into()], None)
     );
     assert!(request_line(&heads[0]).starts_with("GET /v1/models HTTP"));
-    assert!(request_line(&heads[1]).starts_with("GET /v1/models?after_id=claude-b HTTP"));
+    assert!(request_line(&heads[1]).starts_with("GET /v1/models?after_id=model-b HTTP"));
 }
 
 #[test]

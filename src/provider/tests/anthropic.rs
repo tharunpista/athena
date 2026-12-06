@@ -65,8 +65,8 @@ fn msgs() -> serde_json::Value {
 
 #[test]
 fn the_request_body_hoists_system_text_and_requires_max_tokens() {
-    let body = anthropic::request_body("claude-x", &msgs(), None, 1024, true).unwrap();
-    assert_eq!(body["model"], "claude-x");
+    let body = anthropic::request_body("model-x", &msgs(), None, 1024, true).unwrap();
+    assert_eq!(body["model"], "model-x");
     assert_eq!(body["max_tokens"], 1024);
     assert_eq!(body["stream"], true);
     assert_eq!(body["system"], "be brief\n\nno emojis");
@@ -104,7 +104,7 @@ fn unsupported_shapes_are_a_typed_error_not_a_silent_drop() {
 
 #[test]
 fn non_streaming_text_blocks_are_concatenated_and_thinking_is_ignored() {
-    let body = json!({"model": "claude-x", "content": [
+    let body = json!({"model": "model-x", "content": [
         {"type": "thinking", "thinking": "hmm"},
         {"type": "text", "text": "Hello, "},
         {"type": "tool_use", "id": "t", "name": "n", "input": {}},
@@ -115,7 +115,7 @@ fn non_streaming_text_blocks_are_concatenated_and_thinking_is_ignored() {
     assert_eq!(anthropic::parse_turn(&json!({})).text, "");
     let shaped = anthropic::as_chat_completion(&body);
     assert_eq!(shaped["choices"][0]["message"]["content"], "Hello, world");
-    assert_eq!(shaped["model"], "claude-x");
+    assert_eq!(shaped["model"], "model-x");
 }
 
 fn event(json_text: &str) -> Result<SseEvent, AppError> {
@@ -167,7 +167,7 @@ fn anthropic_stream(body: &str, key: &str) -> (Result<ChatTurn, AppError>, Strin
     let key = SecretString::new(key.into());
     let route = Route::unchecked(&agent, "anthropic", &base);
     let mut seen = String::new();
-    let turn = stream_chat_with(&route, Some(&key), "claude-x", &msgs(), None, &mut |d| {
+    let turn = stream_chat_with(&route, Some(&key), "model-x", &msgs(), None, &mut |d| {
         seen.push_str(d);
         Ok(())
     });
@@ -231,14 +231,14 @@ fn an_anthropic_401_is_auth_rejected_with_the_shared_wording_and_no_leak() {
 
 #[test]
 fn anthropic_discovery_sends_x_api_key_and_version_but_no_bearer() {
-    let body = r#"{"data":[{"id":"claude-b"},{"id":"claude-a"}]}"#;
+    let body = r#"{"data":[{"id":"model-b"},{"id":"model-a"}]}"#;
     let (base, handle) = serve_once(http("200 OK", body));
     let agent = build_guarded_agent(5, true);
     let key = SecretString::new(SECRET_KEY.into());
     let route = Route::unchecked(&agent, "anthropic", &base);
     assert_eq!(
         list_models_with(&route, Some(&key)).unwrap(),
-        ["claude-a", "claude-b"]
+        ["model-a", "model-b"]
     );
     let head = handle.join().unwrap().to_lowercase();
     assert!(head.starts_with("get /v1/models "), "{head}");
@@ -252,12 +252,12 @@ fn anthropic_discovery_sends_x_api_key_and_version_but_no_bearer() {
 
 #[test]
 fn an_anthropic_probe_posts_messages_and_returns_an_openai_shaped_reply() {
-    let reply = r#"{"model":"claude-x","content":[{"type":"text","text":"ok"}]}"#;
+    let reply = r#"{"model":"model-x","content":[{"type":"text","text":"ok"}]}"#;
     let (base, handle) = serve_once(http("200 OK", reply));
     let agent = build_guarded_agent(5, true);
     let key = SecretString::new(SECRET_KEY.into());
     let route = Route::unchecked(&agent, "anthropic", &base);
-    let out = probe_chat(&route, Some(&key), "claude-x", (Duration::from_secs(5), 1)).unwrap();
+    let out = probe_chat(&route, Some(&key), "model-x", (Duration::from_secs(5), 1)).unwrap();
     let head = handle.join().unwrap().to_lowercase();
     assert!(head.starts_with("post /v1/messages "), "{head}");
     assert_eq!(out.body["choices"][0]["message"]["content"], "ok");

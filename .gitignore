@@ -2,7 +2,7 @@
 **/*.rs.bk
 *.pdb
 
-# Agent memory and local Claude Code state: personal, never published.
+# Local agent tool state: personal, never published.
 .claude/agent-memory/
 .claude/settings.local.json
 
