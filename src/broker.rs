@@ -1,32 +1,82 @@
-//! The credential broker: the only path from stored key material to a provider request.
-//! Keys never appear in Debug, Display, errors or audit records; fingerprints stand in.
+//! The credential broker: the only way the runtime obtains credential material for a request.
+//! `decide` runs the policy decision and destination check and audits any refusal. `mint` issues a
+//! `Lease` only for an allowed request; a lease expires and holds one concurrency slot until it is
+//! dropped. Keys never appear in Debug, Display, errors or audit records; fingerprints and account
+//! ids stand in.
 
-use std::collections::BTreeMap;
+mod lease;
+
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use zeroize::ZeroizeOnDrop;
-
-use crate::auth::{AccountId, AuthProviderId, AuthType, CredentialRef};
+use crate::auth::policy::{Resolved, Route};
+use crate::auth::{AccountId, AuthType};
 use crate::config::SecretString;
 use crate::error::AppError;
 use crate::scanner::{self, FingerprintKey};
 
-/// Concurrent requests allowed per credential.
-pub const DEFAULT_MAX_CONCURRENT: usize = 4;
+use lease::{AuditLog, Gauges, Slot};
+pub use lease::{Lease, LeaseKind, LEASE_TTL_SECS};
 
+/// Concurrent requests allowed per provider.
+pub const DEFAULT_MAX_CONCURRENT: usize = 4;
+/// Concurrent requests allowed across every provider.
+pub const DEFAULT_MAX_TOTAL: usize = 16;
+
+/// The value of an audit field that does not apply to the event (no key, no account).
+pub const NONE_FIELD: &str = "none";
+
+/// One audit event. Holds identifiers and fingerprints only, never key material.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditRecord {
     pub provider: String,
+    pub account_id: String,
+    pub auth_type: String,
     pub cred_fingerprint: String,
+    pub purpose: String,
     pub action: String,
     pub outcome: String,
     pub timestamp_unix: u64,
 }
 
+/// The identifying fields shared by every event about one request.
+#[derive(Clone, Copy)]
+pub(crate) struct Subject<'a> {
+    pub provider: &'a str,
+    pub auth: &'a str,
+    pub fingerprint: &'a str,
+    pub account: &'a str,
+    pub purpose: &'a str,
+}
+
+impl AuditRecord {
+    fn new(subject: Subject, (action, outcome): (&str, &str)) -> Self {
+        Self {
+            provider: subject.provider.to_owned(),
+            account_id: subject.account.to_owned(),
+            auth_type: subject.auth.to_owned(),
+            cred_fingerprint: subject.fingerprint.to_owned(),
+            purpose: subject.purpose.to_owned(),
+            action: action.to_owned(),
+            outcome: outcome.to_owned(),
+            timestamp_unix: now_unix(),
+        }
+    }
+
+    /// The same request's identifiers with a new action, for a later event on that lease.
+    pub(crate) fn event(&self, action: &str, outcome: &str) -> Self {
+        Self {
+            action: action.to_owned(),
+            outcome: outcome.to_owned(),
+            timestamp_unix: now_unix(),
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum BrokerError {
-    NoCredential(String),
     Expired,
     TooManyRequests,
 }
@@ -34,7 +84,6 @@ pub enum BrokerError {
 impl fmt::Display for BrokerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoCredential(provider) => write!(f, "no credential for provider `{provider}`"),
             Self::Expired => f.write_str("credential has expired"),
             Self::TooManyRequests => {
                 f.write_str("too many concurrent requests for this credential")
@@ -49,194 +98,168 @@ impl From<BrokerError> for AppError {
     }
 }
 
-/// Holds one in-flight slot; dropping it frees the slot.
-struct Slot(Arc<Mutex<usize>>);
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut count = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        *count = count.saturating_sub(1);
-    }
-}
-
-/// The key for one request. Zeroed on drop, and it has no Debug or Display.
-#[derive(ZeroizeOnDrop)]
-pub struct AuthorizedRequest {
-    key: SecretString,
-    #[zeroize(skip)]
-    _slot: Slot,
-}
-
-impl AuthorizedRequest {
-    pub fn secret(&self) -> &SecretString {
-        &self.key
-    }
-}
-
-struct Entry {
-    key: SecretString,
-    cred_ref: CredentialRef,
-    /// Distinct per secret even when fingerprints are unkeyed; keeps the in-flight counter of a re-added key.
-    identity: String,
-    expires_at: Option<u64>,
-    in_flight: Arc<Mutex<usize>>,
+/// Seconds since the Unix epoch; zero if the clock is before it.
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 pub struct CredentialBroker {
-    entries: BTreeMap<String, Entry>,
-    audit: Mutex<Vec<AuditRecord>>,
-    max_concurrent: usize,
+    audit: Arc<AuditLog>,
+    gauges: Arc<Gauges>,
+    max_per_provider: usize,
+    max_total: usize,
     fingerprints: Option<FingerprintKey>,
 }
 
-fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+fn route_name(route: Route) -> &'static str {
+    match route {
+        Route::Credential(AuthType::ApiKey) => "api_key",
+        Route::Credential(AuthType::OAuth2) => "oauth2",
+        Route::Credential(AuthType::CliSubscription) => "cli_subscription",
+        Route::Credential(AuthType::LocalEndpoint) => "local_endpoint",
+        Route::Unauthenticated => "none",
+    }
+}
+
+fn account_name(account: Option<&AccountId>) -> &str {
+    account.map_or(NONE_FIELD, AccountId::as_str)
 }
 
 impl CredentialBroker {
     pub fn new() -> Self {
-        Self::with_limit(DEFAULT_MAX_CONCURRENT)
+        Self::with_limits(DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_TOTAL)
     }
 
-    pub fn with_limit(max_concurrent: usize) -> Self {
+    pub fn with_limits(max_per_provider: usize, max_total: usize) -> Self {
         Self {
-            entries: BTreeMap::new(),
-            audit: Mutex::new(Vec::new()),
-            max_concurrent,
+            audit: Arc::new(AuditLog::default()),
+            gauges: Arc::new(Gauges::default()),
+            max_per_provider,
+            max_total,
             fingerprints: None,
         }
     }
 
-    /// Registers a copy of `key` for `provider`, replacing any earlier one. The same key keeps
-    /// its in-flight counter, so the concurrency limit survives re-adding it.
-    pub fn add_for(
-        &mut self,
-        provider: &AuthProviderId,
-        key: &SecretString,
-        expires_at: Option<u64>,
-    ) -> CredentialRef {
-        let fp = self
-            .fingerprints
-            .clone()
-            .unwrap_or_else(scanner::active_key);
-        let cred_ref = CredentialRef::from_secret(
-            provider.clone(),
-            AccountId::default(),
-            AuthType::ApiKey,
-            Some(&fp),
-            key.expose(),
-        );
-        let identity = fp.opaque_id("athena/cred-id", key.expose());
-        let in_flight = match self.entries.get(provider.as_str()) {
-            Some(old) if old.identity == identity => Arc::clone(&old.in_flight),
-            _ => Arc::new(Mutex::new(0)),
-        };
-        let entry = Entry {
-            key: SecretString::new(key.expose().to_owned()),
-            cred_ref: cred_ref.clone(),
-            identity,
-            expires_at,
-            in_flight,
-        };
-        self.entries.insert(provider.as_str().to_owned(), entry);
-        cred_ref
-    }
-
-    /// Brings the broker in line with the key read for this turn: a key that is gone is removed,
-    /// any other is (re)registered. In-flight counts are kept.
-    pub fn sync(&mut self, provider: &str, key: Option<&SecretString>) {
-        let provider = &canonical(provider);
-        // An id that is not a valid `AuthProviderId` never had a key (lookup rejects it), so
-        // there is nothing to register.
-        match (AuthProviderId::new(provider), key) {
-            (Ok(id), Some(key)) => {
-                self.add_for(&id, key, None);
-            }
-            _ => {
-                self.entries.remove(provider);
-            }
+    /// Runs the policy decision for one request and checks the destination it is bound to. A
+    /// refusal from either is audited (with the key's fingerprint whenever a key was decided) and
+    /// returned unchanged. Nothing is minted: the caller mints the lease when it dispatches.
+    pub fn decide(
+        &self,
+        provider: &str,
+        base_url: &str,
+        purpose: &str,
+        decide: impl FnOnce() -> Result<Resolved, AppError>,
+    ) -> Result<Resolved, AppError> {
+        let resolved = decide().map_err(|err| {
+            let subject = Subject {
+                provider,
+                auth: NONE_FIELD,
+                fingerprint: NONE_FIELD,
+                account: NONE_FIELD,
+                purpose,
+            };
+            self.refuse(subject, err)
+        })?;
+        if let Err(err) = resolved.check_destination(provider, base_url) {
+            let fingerprint = self.fingerprint(resolved.key.as_ref());
+            let subject = Subject {
+                provider,
+                auth: route_name(resolved.route),
+                fingerprint: &fingerprint,
+                account: account_name(resolved.account.as_ref()),
+                purpose,
+            };
+            return Err(self.refuse(subject, err));
         }
+        Ok(resolved)
     }
 
-    fn record(&self, provider: &str, fingerprint: &str, action: String, outcome: &str) {
-        let record = AuditRecord {
-            provider: provider.to_owned(),
-            cred_fingerprint: fingerprint.to_owned(),
-            action,
-            outcome: outcome.to_owned(),
-            timestamp_unix: now_unix(),
+    /// `decide`, then `mint` for the allowed request: the one call for a request that dispatches now.
+    pub fn acquire(
+        &self,
+        provider: &str,
+        base_url: &str,
+        purpose: &str,
+        decide: impl FnOnce() -> Result<Resolved, AppError>,
+    ) -> Result<Lease, AppError> {
+        let resolved = self.decide(provider, base_url, purpose, decide)?;
+        self.mint(
+            resolved.route,
+            resolved.key.as_ref(),
+            provider,
+            resolved.account.as_ref(),
+            purpose,
+        )
+    }
+
+    /// Mints a lease for a decision the caller has already made and destination-checked. The route
+    /// and key must agree (see `lease::kind_for`); anything else is refused and audited.
+    pub fn mint(
+        &self,
+        route: Route,
+        key: Option<&SecretString>,
+        provider: &str,
+        account: Option<&AccountId>,
+        purpose: &str,
+    ) -> Result<Lease, AppError> {
+        let fingerprint = self.fingerprint(key);
+        let subject = Subject {
+            provider,
+            auth: route_name(route),
+            fingerprint: &fingerprint,
+            account: account_name(account),
+            purpose,
         };
+        let kind = lease::kind_for(route, key).map_err(|reason| {
+            self.note(subject, ("denied", reason));
+            AppError::Config(reason.to_owned())
+        })?;
+        if !self
+            .gauges
+            .take(provider, self.max_per_provider, self.max_total)
+        {
+            self.note(subject, ("denied", "refused: busy"));
+            return Err(BrokerError::TooManyRequests.into());
+        }
+        let record = AuditRecord::new(subject, ("minted", "ok"));
+        self.audit.push(record.clone());
+        let slot = Slot::new(Arc::clone(&self.gauges), Arc::clone(&self.audit), record);
+        Ok(Lease::assemble(
+            kind,
+            key,
+            now_unix() + LEASE_TTL_SECS,
+            slot,
+        ))
+    }
+
+    fn fingerprint(&self, key: Option<&SecretString>) -> String {
+        key.map_or_else(
+            || NONE_FIELD.to_owned(),
+            |k| {
+                let fp = self
+                    .fingerprints
+                    .clone()
+                    .unwrap_or_else(scanner::active_key);
+                fp.display(k.expose())
+            },
+        )
+    }
+
+    fn note(&self, subject: Subject, (action, outcome): (&str, &str)) {
         self.audit
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(record);
+            .push(AuditRecord::new(subject, (action, outcome)));
     }
 
-    /// Checks expiry and the concurrency limit, and audits the outcome. Revocation is persisted in
-    /// the vault: a revoked key is never loaded, so it never reaches the broker.
-    pub fn authorize_request(
-        &self,
-        provider: &str,
-        purpose: &str,
-    ) -> Result<AuthorizedRequest, BrokerError> {
-        let action = format!("authorize:{purpose}");
-        let provider = &canonical(provider);
-        let Some(entry) = self.entries.get(provider) else {
-            self.record(provider, "none", action, "refused: no credential");
-            return Err(BrokerError::NoCredential(provider.to_owned()));
-        };
-        let fp = entry.cred_ref.display_fingerprint();
-        if entry.expires_at.is_some_and(|at| at <= now_unix()) {
-            self.record(provider, fp, action, "refused: expired");
-            return Err(BrokerError::Expired);
-        }
-        let mut count = entry.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        if *count >= self.max_concurrent {
-            drop(count);
-            self.record(provider, fp, action, "refused: busy");
-            return Err(BrokerError::TooManyRequests);
-        }
-        *count += 1;
-        drop(count);
-        self.record(provider, fp, action, "ok");
-        Ok(AuthorizedRequest {
-            key: SecretString::new(entry.key.expose().to_owned()),
-            _slot: Slot(Arc::clone(&entry.in_flight)),
-        })
-    }
-
-    /// `Ok(None)` when no credential is registered (keyless loopback endpoints).
-    pub fn authorize_if_present(
-        &self,
-        provider: &str,
-        purpose: &str,
-    ) -> Result<Option<AuthorizedRequest>, BrokerError> {
-        if !self.entries.contains_key(&canonical(provider)) {
-            return Ok(None);
-        }
-        self.authorize_request(provider, purpose).map(Some)
-    }
-
-    /// As `authorize_request`, for a validated provider id.
-    pub fn authorize_for(
-        &self,
-        provider: &AuthProviderId,
-        purpose: &str,
-    ) -> Result<AuthorizedRequest, BrokerError> {
-        self.authorize_request(provider.as_str(), purpose)
+    /// Audits a refused request and hands back the original error, so its kind reaches the caller.
+    fn refuse(&self, subject: Subject, err: AppError) -> AppError {
+        self.note(subject, ("denied", "refused"));
+        err
     }
 }
 
-/// The id every entry is stored under: trimmed and lowercased as `AuthProviderId` does, or as
-/// given when it is not a valid id (then no normalised spelling can collide with it).
-fn canonical(provider: &str) -> String {
-    AuthProviderId::new(provider).map_or_else(|_| provider.to_owned(), |id| id.as_str().to_owned())
-}
-
-/// Test-only surface: nothing in production reads the audit log, so only the broker contract
-/// tests need these.
+/// Test-only surface: nothing in production reads the audit log.
 #[cfg(test)]
 impl CredentialBroker {
     /// Uses `key` instead of the process-wide one.
@@ -245,14 +268,8 @@ impl CredentialBroker {
         self
     }
 
-    pub fn credential_ref(&self, provider: &str) -> Option<CredentialRef> {
-        self.entries
-            .get(&canonical(provider))
-            .map(|e| e.cred_ref.clone())
-    }
-
     pub fn audit(&self) -> Vec<AuditRecord> {
-        self.audit.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.audit.snapshot()
     }
 }
 

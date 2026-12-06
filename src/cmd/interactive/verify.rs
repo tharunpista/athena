@@ -6,8 +6,9 @@ use std::io::Write;
 
 use super::connect::{Acquired, Connect};
 use crate::auth::oauth::{save_device_grant, Ctx, OAuthClient};
-use crate::auth::{AccountId, AuthProviderId};
-use crate::broker::CredentialBroker;
+use crate::auth::policy::Route;
+use crate::auth::{AccountId, AuthProviderId, AuthType};
+use crate::broker::{now_unix, CredentialBroker, Lease};
 use crate::cancel::CancelFlag;
 use crate::catalog::scan::{self, entry_code};
 use crate::catalog::{ModelEntry, ProbeConfig, State, Target};
@@ -24,17 +25,27 @@ pub(super) fn display_fingerprint(paths: &AppPaths, key: &str) -> String {
     scan::fp_key(&paths.athena_home).display(key)
 }
 
-/// The key goes through broker authorization before it is used for any request.
-fn authorize(id: &str, secret: Option<&SecretString>) -> Result<Option<SecretString>, AppError> {
+/// The probe's key is used only under a lease minted for this connect. The lease holds the connect's
+/// concurrency slot and zeroes its key on drop, so the probe's copy never outlives it.
+fn probe_lease(
+    broker: &CredentialBroker,
+    id: &str,
+    secret: Option<&SecretString>,
+) -> Result<Option<Lease>, AppError> {
     let Some(secret) = secret else {
         return Ok(None);
     };
     let id =
         AuthProviderId::new(id).map_err(|_| AppError::Runtime("invalid provider id".into()))?;
-    let mut broker = CredentialBroker::new();
-    broker.add_for(&id, secret, None);
-    let auth = broker.authorize_for(&id, "connect")?;
-    Ok(Some(SecretString::new(auth.secret().expose().to_owned())))
+    let lease = broker.mint(
+        Route::Credential(AuthType::ApiKey),
+        Some(secret),
+        id.as_str(),
+        None,
+        "connect",
+    )?;
+    lease.ensure_live(now_unix())?;
+    Ok(Some(lease))
 }
 
 /// `ModelRetired: 1, Timeout: 2`, fixed codes and counts only.
@@ -180,6 +191,7 @@ fn save_with(
 
 /// Live check of the endpoint and credential, then persist. Nothing is saved when it fails.
 pub(super) fn verify_and_save(
+    broker: &CredentialBroker,
     c: &mut Connect,
     (id, base_url, pending): (&str, &str, Option<ProviderEntry>),
     got: Acquired,
@@ -199,14 +211,21 @@ pub(super) fn verify_and_save(
             (Some(access), Some((tokens, (token_url, client_id))))
         }
     };
-    let key = match authorize(id, secret.as_ref()) {
-        Ok(key) => key,
+    // Held until this function returns: the probe and the save both run under this lease.
+    let lease = match probe_lease(broker, id, secret.as_ref()) {
+        Ok(lease) => lease,
         Err(e) => {
             return Ok(writeln!(
                 err,
                 "credential refused ({e}); nothing was saved"
             )?)
         }
+    };
+    let key = match &lease {
+        Some(lease) => lease
+            .http_key()?
+            .map(|k| SecretString::new(k.expose().to_owned())),
+        None => None,
     };
     let target = Target {
         provider: id.to_owned(),

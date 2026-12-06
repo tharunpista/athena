@@ -205,8 +205,7 @@ fn a_tool_loop_over_the_wire_sends_tool_use_then_tool_result() {
     let transcript = crate::agent::run(
         Vec::new(),
         "go",
-        3,
-        false,
+        (3, false),
         &cancel,
         &mut out,
         |messages, on_delta| {

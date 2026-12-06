@@ -12,6 +12,7 @@ use super::interactive::{run_loop, ActiveModel, Connect, Settings};
 use super::tests_auth_subscription::Rig;
 use crate::auth::tests_subscription::{assert_killed, entitlement, Behavior, PLANT};
 use crate::auth::{AccountId, AuthProviderId};
+use crate::broker::CredentialBroker;
 use crate::cli::{ModelRef, WorkMode};
 use crate::config::{Config, ProviderEntry};
 use crate::credentials::subscription as stored;
@@ -63,7 +64,6 @@ fn exec(rig: &Rig, seams: &Seams, model: &str) -> (Result<(), AppError>, String)
             model: model.into(),
         },
         base_url: BASE_URL.into(),
-        key: None,
         paths: rig.paths(),
         cwd: rig.work.0.clone(),
     };
@@ -99,7 +99,9 @@ fn interactive(rig: &Rig, seams: &Seams, model: &str) -> Repl {
         session_keys: Default::default(),
         subscription: None,
     };
+    let broker = CredentialBroker::new();
     let settings = Settings {
+        broker: &broker,
         root: &rig.work.0,
         mode: WorkMode::Manual,
         max_turns: 4,

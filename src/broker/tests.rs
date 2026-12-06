@@ -1,74 +1,214 @@
 use super::*;
+use crate::auth::policy::BoundEndpoint;
+use crate::auth::AuthError;
 
 const KEY: &str = "sk-test-0001-abcdef";
+const PLANTED: &str = "sk-test-ZEROIZE-0001";
+const ACME_BASE: &str = "https://api.acme.test/v1";
 
-fn acme() -> AuthProviderId {
-    AuthProviderId::new("acme").unwrap()
+fn api_key(key: &str) -> Resolved {
+    Resolved {
+        route: Route::Credential(AuthType::ApiKey),
+        key: Some(SecretString::new(key.into())),
+        endpoint: None,
+        account: None,
+        fallback: Vec::new(),
+    }
 }
 
-fn broker_with(limit: usize, expires_at: Option<u64>) -> (CredentialBroker, CredentialRef) {
-    let mut broker = CredentialBroker::with_limit(limit);
-    let cred = broker.add_for(&acme(), &SecretString::new(KEY.into()), expires_at);
-    (broker, cred)
+fn acquire_key(broker: &CredentialBroker, key: &str) -> Result<Lease, AppError> {
+    broker.acquire("acme", ACME_BASE, "chat", || Ok(api_key(key)))
+}
+
+fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+#[test]
+fn a_header_lease_carries_the_key_and_audits_the_mint() {
+    let broker = CredentialBroker::new();
+    let lease = acquire_key(&broker, KEY).unwrap();
+    assert_eq!(lease.kind(), LeaseKind::Header);
+    assert_eq!(lease.http_key().unwrap().unwrap().expose(), KEY);
+    let last = broker.audit().pop().unwrap();
+    assert_eq!(
+        (last.action.as_str(), last.outcome.as_str()),
+        ("minted", "ok")
+    );
+    assert_eq!(last.auth_type, "api_key");
 }
 
 #[test]
-fn authorization_succeeds_and_yields_the_key() {
-    let (broker, _) = broker_with(2, None);
-    let auth = broker.authorize_request("acme", "chat").unwrap();
-    assert_eq!(auth.secret().expose(), KEY);
-    assert_eq!(broker.audit().last().unwrap().outcome, "ok");
+fn a_refused_decision_mints_nothing_and_is_audited() {
+    let broker = CredentialBroker::with_limits(1, 1);
+    let err = broker
+        .acquire("acme", ACME_BASE, "chat", || {
+            Err(AppError::Config("no credential".into()))
+        })
+        .err()
+        .unwrap();
+    assert!(matches!(err, AppError::Config(ref m) if m == "no credential"));
+    assert_eq!(broker.audit().last().unwrap().action, "denied");
+    // Nothing was taken: the single slot is still free.
+    assert!(acquire_key(&broker, KEY).is_ok());
 }
 
 #[test]
-fn unknown_provider_is_refused_and_optional_lookup_is_none() {
-    let (broker, _) = broker_with(2, None);
-    let err = broker.authorize_request("other", "chat").err().unwrap();
-    assert_eq!(err, BrokerError::NoCredential("other".into()));
-    assert!(broker
-        .authorize_if_present("other", "chat")
-        .unwrap()
-        .is_none());
-    assert!(broker
-        .authorize_if_present("acme", "chat")
-        .unwrap()
-        .is_some());
+fn a_revoked_or_expired_policy_refusal_is_audited_without_any_key() {
+    let broker = CredentialBroker::new();
+    for error in [AuthError::Revoked, AuthError::Expired] {
+        let err = broker
+            .acquire("acme", ACME_BASE, "chat", || Err(AppError::from(error)))
+            .err()
+            .unwrap();
+        assert!(!err.to_string().contains("test-0001"));
+    }
+    let shown = format!("{:?}", broker.audit());
+    assert_eq!(broker.audit().len(), 2);
+    assert!(broker.audit().iter().all(|r| r.action == "denied"));
+    assert!(!shown.contains("test-0001"));
 }
 
 #[test]
-fn expired_credential_is_refused() {
-    let (broker, _) = broker_with(2, Some(1));
-    let err = broker.authorize_request("acme", "chat").err().unwrap();
-    assert_eq!(err, BrokerError::Expired);
-    assert_eq!(broker.audit().last().unwrap().outcome, "refused: expired");
+fn an_expired_lease_is_refused_before_dispatch() {
+    let broker = CredentialBroker::new();
+    let lease = acquire_key(&broker, KEY).unwrap();
+    let now = now_unix();
+    assert!(lease.ensure_live(now).is_ok());
+    let later = now + LEASE_TTL_SECS + 1;
+    assert_eq!(
+        lease.ensure_live(later).err().unwrap(),
+        BrokerError::Expired
+    );
+    assert_eq!(broker.audit().last().unwrap().action, "expired");
 }
 
 #[test]
-fn credential_valid_in_the_future_is_accepted() {
-    let (broker, _) = broker_with(2, Some(u64::MAX));
-    assert!(broker.authorize_request("acme", "chat").is_ok());
+fn a_local_lease_is_bound_to_the_endpoint_it_was_validated_for() {
+    let base = "http://127.0.0.1:19101/v1";
+    crate::provider::register_local_endpoint(base, false);
+    let bound = |url: &str| Resolved {
+        route: Route::Credential(AuthType::LocalEndpoint),
+        key: Some(SecretString::new(KEY.into())),
+        endpoint: Some(BoundEndpoint {
+            base_url: url.into(),
+            allow_non_loopback: false,
+        }),
+        account: None,
+        fallback: Vec::new(),
+    };
+    let broker = CredentialBroker::new();
+    let lease = broker
+        .acquire("ollama", base, "chat", || Ok(bound(base)))
+        .unwrap();
+    assert_eq!(lease.kind(), LeaseKind::Header);
+
+    let other = "http://127.0.0.1:19102/v1";
+    let err = broker
+        .acquire("ollama", other, "chat", || Ok(bound(base)))
+        .err()
+        .unwrap();
+    assert!(!err.to_string().contains(KEY));
+    assert_eq!(broker.audit().last().unwrap().action, "denied");
 }
 
 #[test]
-fn concurrent_authorizations_are_bounded_by_the_limit() {
-    let (broker, _) = broker_with(2, None);
-    let first = broker.authorize_request("acme", "chat").unwrap();
-    let _second = broker.authorize_request("acme", "chat").unwrap();
-    let err = broker.authorize_request("acme", "chat").err().unwrap();
-    assert_eq!(err, BrokerError::TooManyRequests);
+fn a_keyless_loopback_lease_is_unauthenticated_and_carries_no_key() {
+    let broker = CredentialBroker::new();
+    let resolved = Resolved {
+        route: Route::Unauthenticated,
+        key: None,
+        endpoint: None,
+        account: None,
+        fallback: Vec::new(),
+    };
+    let lease = broker
+        .acquire("acme", ACME_BASE, "chat", || Ok(resolved))
+        .unwrap();
+    assert_eq!(lease.kind(), LeaseKind::Unauthenticated);
+    assert!(lease.http_key().unwrap().is_none());
+}
+
+#[test]
+fn a_cli_delegation_lease_refuses_raw_key_extraction_and_allows_delegation() {
+    let broker = CredentialBroker::new();
+    let lease = broker
+        .mint(
+            Route::Credential(AuthType::CliSubscription),
+            None,
+            "acme",
+            None,
+            "chat",
+        )
+        .unwrap();
+    assert_eq!(lease.kind(), LeaseKind::CliDelegation);
+    assert_eq!(
+        lease.http_key().err().unwrap(),
+        AuthError::UnsupportedOperation
+    );
+    assert!(lease.delegate().is_ok());
+}
+
+#[test]
+fn a_subscription_with_a_key_and_a_key_route_without_one_are_refused() {
+    let broker = CredentialBroker::new();
+    let key = SecretString::new(KEY.into());
+    let subscription = broker.mint(
+        Route::Credential(AuthType::CliSubscription),
+        Some(&key),
+        "acme",
+        None,
+        "chat",
+    );
+    assert!(subscription.is_err());
+    let no_key = broker.mint(
+        Route::Credential(AuthType::ApiKey),
+        None,
+        "acme",
+        None,
+        "chat",
+    );
+    assert!(no_key.is_err());
+    let header_lease = acquire_key(&broker, KEY).unwrap();
+    assert_eq!(
+        header_lease.delegate().err().unwrap(),
+        AuthError::UnsupportedOperation
+    );
+    let denied = broker
+        .audit()
+        .iter()
+        .filter(|r| r.action == "denied")
+        .count();
+    assert_eq!(denied, 2);
+}
+
+#[test]
+fn the_per_provider_cap_refuses_then_frees_a_slot_on_drop() {
+    let broker = CredentialBroker::with_limits(2, 16);
+    let first = acquire_key(&broker, KEY).unwrap();
+    let _second = acquire_key(&broker, KEY).unwrap();
+    let err = acquire_key(&broker, KEY).err().unwrap();
+    assert!(matches!(err, AppError::Runtime(ref m) if m.contains("too many")));
     drop(first);
-    assert!(broker.authorize_request("acme", "chat").is_ok());
+    assert!(acquire_key(&broker, KEY).is_ok());
 }
 
 #[test]
-fn the_limit_holds_across_threads() {
-    let (broker, _) = broker_with(3, None);
+fn the_global_cap_applies_across_providers() {
+    let broker = CredentialBroker::with_limits(4, 2);
+    let mint = |provider: &str| broker.mint(Route::Unauthenticated, None, provider, None, "chat");
+    let _a = mint("alpha").unwrap();
+    let _b = mint("beta").unwrap();
+    assert!(mint("gamma").is_err());
+}
+
+#[test]
+fn the_global_limit_holds_across_threads() {
+    let broker = CredentialBroker::with_limits(8, 3);
     let granted = std::sync::atomic::AtomicUsize::new(0);
     let gate = std::sync::Barrier::new(8);
     std::thread::scope(|s| {
         for _ in 0..8 {
             s.spawn(|| {
-                let held = broker.authorize_request("acme", "chat");
+                let held = acquire_key(&broker, KEY);
                 gate.wait(); // every thread holds its result before any releases
                 if held.is_ok() {
                     granted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -80,147 +220,102 @@ fn the_limit_holds_across_threads() {
 }
 
 #[test]
+fn slots_release_under_load_and_the_audit_balances() {
+    let broker = CredentialBroker::with_limits(4, 16);
+    let granted = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| {
+                for _ in 0..100 {
+                    if acquire_key(&broker, KEY).is_ok() {
+                        granted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    let audit = broker.audit();
+    let count = |action: &str| audit.iter().filter(|r| r.action == action).count();
+    assert_eq!(count("minted"), granted.into_inner());
+    assert_eq!(count("minted"), count("released"));
+    // Every slot came back, so the full per-provider cap is free again.
+    let leases: Vec<_> = (0..4).map(|_| acquire_key(&broker, KEY).unwrap()).collect();
+    assert_eq!(leases.len(), 4);
+}
+
+#[test]
 fn audit_and_debug_output_never_contain_the_key() {
-    let (broker, cred) = broker_with(1, None);
-    let _held = broker.authorize_request("acme", "chat").unwrap();
-    let _ = broker.authorize_request("acme", "chat");
-    let shown = format!("{:?} {cred:?}", broker.audit());
+    let broker = CredentialBroker::with_limits(1, 1);
+    let _held = acquire_key(&broker, KEY).unwrap();
+    let _ = acquire_key(&broker, KEY);
+    let shown = format!("{:?}", broker.audit());
     assert!(!shown.contains("test-0001"));
-    assert!(shown.contains(cred.display_fingerprint()));
-    assert!(cred.display_fingerprint().starts_with("fp-"));
-    assert!(cred.to_string().contains("acme:api_key:"));
+    assert!(shown.contains("fp-"));
 }
 
 #[test]
-fn errors_never_contain_the_key() {
-    for err in [
-        BrokerError::Expired,
-        BrokerError::TooManyRequests,
-        BrokerError::NoCredential("acme".into()),
-    ] {
-        assert!(!format!("{err} {err:?}").contains("test-0001"));
-    }
-}
-
-// ---- session scope: one broker for every turn ----
-
-fn turn(broker: &mut CredentialBroker, key: Option<&str>) {
-    let key = key.map(|k| SecretString::new(k.into()));
-    broker.sync("acme", key.as_ref());
-}
-
-#[test]
-fn a_removed_key_is_not_used_on_the_next_turn() {
-    let mut broker = CredentialBroker::new();
-    turn(&mut broker, Some(KEY));
-    assert!(broker.authorize_request("acme", "chat").is_ok());
-    turn(&mut broker, None);
-    assert!(broker
-        .authorize_if_present("acme", "chat")
-        .unwrap()
-        .is_none());
-    assert_eq!(
-        broker.authorize_request("acme", "chat").err().unwrap(),
-        BrokerError::NoCredential("acme".into())
-    );
-}
-
-#[test]
-fn the_concurrency_limit_holds_across_turns() {
-    let mut broker = CredentialBroker::with_limit(1);
-    turn(&mut broker, Some(KEY));
-    let held = broker.authorize_request("acme", "chat").unwrap();
-    turn(&mut broker, Some(KEY));
-    assert_eq!(
-        broker.authorize_request("acme", "chat").err().unwrap(),
-        BrokerError::TooManyRequests
-    );
-    drop(held);
-    assert!(broker.authorize_request("acme", "chat").is_ok());
-}
-
-#[test]
-fn a_new_session_starts_clean() {
-    let mut first = CredentialBroker::with_limit(1);
-    turn(&mut first, Some(KEY));
-    let _held = first.authorize_request("acme", "chat");
-    let mut second = CredentialBroker::with_limit(1);
-    turn(&mut second, Some(KEY));
-    assert!(second.authorize_request("acme", "chat").is_ok());
-    assert_eq!(second.audit().len(), 1);
-}
-
-#[test]
-fn one_secret_and_key_give_the_same_display_fingerprint_in_auth_broker_and_scanner() {
-    use crate::auth::{AccountId, AuthProviderId, AuthType};
+fn the_audited_fingerprint_is_the_scanner_display() {
     let fp = FingerprintKey::from_material(&[7u8; 32]);
-    let secret = SecretString::new(KEY.into());
-    let mut broker = CredentialBroker::new().with_fingerprint_key(fp.clone());
-    let from_broker = broker
-        .add_for(&acme(), &secret, None)
-        .display_fingerprint()
-        .to_owned();
-    let id = AuthProviderId::new("acme").unwrap();
-    let from_auth = crate::auth::CredentialRef::from_secret(
-        id,
-        AccountId::default(),
-        AuthType::ApiKey,
-        Some(&fp),
-        KEY,
-    );
+    let broker = CredentialBroker::new().with_fingerprint_key(fp.clone());
+    let _lease = acquire_key(&broker, KEY).unwrap();
     let from_scanner = fp.display(KEY);
-    assert_eq!(from_broker, from_scanner);
-    assert_eq!(from_auth.display_fingerprint(), from_scanner);
+    assert_eq!(broker.audit()[0].cred_fingerprint, from_scanner);
     assert!(from_scanner.starts_with("fp-") && from_scanner.len() == 27);
     assert_eq!(scanner::scan_with(&fp, KEY)[0].fingerprint, from_scanner);
 }
 
 #[test]
-fn unkeyed_fingerprints_agree_too() {
+fn unkeyed_fingerprints_are_named_as_such() {
     let fp = FingerprintKey::unkeyed();
-    let mut broker = CredentialBroker::new().with_fingerprint_key(fp.clone());
-    let cred = broker.add_for(&acme(), &SecretString::new(KEY.into()), None);
-    assert_eq!(cred.display_fingerprint(), "fp-unkeyed");
+    let broker = CredentialBroker::new().with_fingerprint_key(fp.clone());
+    let _lease = acquire_key(&broker, KEY).unwrap();
+    assert_eq!(broker.audit()[0].cred_fingerprint, "fp-unkeyed");
     assert_eq!(fp.display(KEY), "fp-unkeyed");
 }
 
 #[test]
-fn provider_ids_are_normalised_on_every_broker_entry_point() {
-    use crate::auth::AuthProviderId;
-    let mut broker = CredentialBroker::new();
-    let id = AuthProviderId::new("MyLocal").unwrap();
-    broker.add_for(&id, &SecretString::new(KEY.into()), None);
-    assert!(broker.authorize_request("mylocal", "chat").is_ok());
-    assert!(broker.authorize_request("MyLocal", "chat").is_ok());
-    assert_eq!(
-        broker.authorize_for(&id, "chat").unwrap().secret().expose(),
-        KEY
-    );
-    assert!(broker.credential_ref(" MYLOCAL ").is_some());
+fn errors_never_contain_the_key() {
+    for err in [BrokerError::Expired, BrokerError::TooManyRequests] {
+        assert!(!format!("{err} {err:?}").contains("test-0001"));
+    }
 }
 
-const PLANTED: &str = "sk-test-ZEROIZE-0001";
-
-fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
-
-// Approach: compile-time ZeroizeOnDrop bound on the request and its key, plus redaction checks.
 #[test]
-fn authorized_request_wipes_on_drop_and_never_prints_the_key() {
-    let mut broker = CredentialBroker::new();
-    let cred = broker.add_for(&acme(), &SecretString::new(PLANTED.into()), None);
-    let auth = broker.authorize_request("acme", "chat").unwrap();
-    wipes_on_drop(&auth);
-    wipes_on_drop(auth.secret());
-    assert_eq!(auth.secret().expose(), PLANTED);
+fn a_lease_wipes_its_key_on_drop_and_never_prints_it() {
+    let broker = CredentialBroker::new();
+    let lease = acquire_key(&broker, PLANTED).unwrap();
+    wipes_on_drop(&lease);
+    let key = lease.http_key().unwrap().unwrap();
+    assert_eq!(key.expose(), PLANTED);
     let texts = [
-        format!("{:?}", auth.secret()),
-        format!("{}", auth.secret()),
-        format!("{cred}"),
-        format!("{cred:?}"),
-        serde_json::to_string(&cred).unwrap(),
+        format!("{key:?}"),
+        format!("{key}"),
         format!("{:?}", broker.audit()),
     ];
     for text in texts {
         assert!(!text.contains("ZEROIZE"), "{text}");
     }
+}
+
+#[test]
+fn the_audit_record_carries_the_account_and_a_fingerprint_never_the_key() {
+    let fp = FingerprintKey::from_material(&[7u8; 32]);
+    let broker = CredentialBroker::new().with_fingerprint_key(fp);
+    let account = AccountId::new("work").unwrap();
+    let key = SecretString::new(KEY.into());
+    let _lease = broker
+        .mint(
+            Route::Credential(AuthType::OAuth2),
+            Some(&key),
+            "acme",
+            Some(&account),
+            "chat",
+        )
+        .unwrap();
+    let minted = broker.audit()[0].clone();
+    assert_eq!(minted.account_id, "work");
+    assert_eq!(minted.auth_type, "oauth2");
+    assert_eq!(minted.purpose, "chat");
+    assert!(minted.cred_fingerprint.starts_with("fp-") && minted.cred_fingerprint.len() == 27);
+    assert!(!format!("{minted:?}").contains("test-0001"));
 }

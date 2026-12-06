@@ -10,6 +10,7 @@ use super::{verify, ActiveModel};
 use crate::auth::policy::{self, Request, Resolved, Route};
 use crate::auth::subscription::CliAdapter;
 use crate::auth::{AuthProviderId, AuthType};
+use crate::broker::CredentialBroker;
 use crate::cancel::CancelFlag;
 use crate::cli::parse_session_id;
 use crate::cmd::auth_subscription::{self, Seams};
@@ -442,6 +443,7 @@ fn subscription(c: &Connect, clis: &[&CliAdapter], (input, out, err): Io) -> Res
 
 /// Runs `/connect`. Returns the provider whose credential was deleted, if any.
 pub(in crate::cmd) fn run(
+    broker: &CredentialBroker,
     c: &mut Connect,
     io: Io,
     (cancel, active): (&CancelFlag, Option<&ActiveModel>),
@@ -484,6 +486,7 @@ pub(in crate::cmd) fn run(
         .filter(|a| a.provider == id)
         .map(|a| a.model.as_str());
     verify::verify_and_save(
+        broker,
         c,
         (&id, &base_url, pending),
         got,

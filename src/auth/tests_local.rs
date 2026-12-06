@@ -186,6 +186,7 @@ fn a_local_token_reaches_only_its_own_validated_endpoint() {
             base_url: own.clone(),
             allow_non_loopback: true,
         }),
+        account: None,
         fallback: Vec::new(),
     };
     assert!(widened.check_destination("vllm", &own).is_err());

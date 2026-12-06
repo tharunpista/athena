@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::oauth::{session_bearer, Ctx};
-use super::{AuthError, AuthProviderId, AuthStatus, AuthType};
+use super::{AccountId, AuthError, AuthProviderId, AuthStatus, AuthType};
 use crate::cancel::CancelFlag;
 use crate::catalog::scan;
 use crate::config::{AppPaths, Env, SecretString};
@@ -485,6 +485,8 @@ pub struct BoundEndpoint {
 /// The decision and, for the selected method only, its key. Nothing else is read or refreshed.
 pub struct Resolved {
     pub route: Route,
+    /// The account the route was selected for, when the route has accounts (OAuth, subscription).
+    pub account: Option<AccountId>,
     pub key: Option<SecretString>,
     /// Set for a local-endpoint route, the one whose token `key` is.
     pub endpoint: Option<BoundEndpoint>,
@@ -546,6 +548,7 @@ pub fn resolve(
     let (route, fallback) = (decision.route, decision.fallback);
     let provider = req.provider;
     let mut endpoint = None;
+    let mut account = None;
     let key = match route {
         Route::Credential(AuthType::ApiKey) => {
             let found = match req.session_key {
@@ -566,6 +569,7 @@ pub fn resolve(
                 fp: &fp,
                 cancel: &cancel,
             };
+            account = credentials::oauth::selected_session(paths, provider)?;
             Some(session_bearer(&ctx, provider)?.ok_or(AuthError::MissingCredential)?)
         }
         Route::Credential(AuthType::LocalEndpoint) => {
@@ -580,10 +584,15 @@ pub fn resolve(
             });
             found.token().map(|t| SecretString::new(String::clone(t)))
         }
-        Route::Credential(AuthType::CliSubscription) | Route::Unauthenticated => None,
+        Route::Credential(AuthType::CliSubscription) => {
+            account = credentials::subscription::selected(paths, provider)?.map(|(id, _)| id);
+            None
+        }
+        Route::Unauthenticated => None,
     };
     Ok(Resolved {
         route,
+        account,
         key,
         endpoint,
         fallback,

@@ -159,6 +159,7 @@ fn chat(fx: &Fx, key: bool) -> Result<(), AppError> {
         active: &active,
         key: resolved.key.as_ref(),
         route: resolved.route,
+        account: resolved.account.as_ref(),
     };
     let (seams, tools) = (fx.seams(), json!([]));
     let chat_env = ChatEnv {
@@ -169,8 +170,8 @@ fn chat(fx: &Fx, key: bool) -> Result<(), AppError> {
         tool_schemas: &tools,
     };
     let messages = json!([{"role": "user", "content": "hi"}]);
-    let mut broker = CredentialBroker::new();
-    chat_once(&chat_env, &mut broker, &target, &messages, &mut |_| Ok(())).map(|_| ())
+    let broker = CredentialBroker::new();
+    chat_once(&chat_env, &broker, &target, &messages, &mut |_| Ok(())).map(|_| ())
 }
 
 fn refused(result: Result<(), AppError>) -> String {
@@ -213,10 +214,15 @@ fn a_local_token_is_refused_for_a_model_url_other_than_its_endpoint() {
 
     let mut active = fx.active();
     active.base_url = other.base.clone();
-    let err = match turn_key(Some(&connect), &active) {
-        Err(e) => e.to_string(),
-        Ok(_) => panic!("a URL other than the endpoint must be refused"),
-    };
+    // The destination check is the broker's decision: the turn is refused there, not in `turn_key`.
+    let broker = CredentialBroker::new();
+    let mut err_out = Vec::new();
+    let usable = turn_target(&broker, Some(&connect), Some(&active), &mut err_out).unwrap();
+    assert!(
+        usable.is_none(),
+        "a URL other than the endpoint must be refused"
+    );
+    let err = String::from_utf8(err_out).unwrap();
     assert!(
         !err.contains(TOKEN) && !err.contains(&other.base) && !err.contains(&bound),
         "{err}"
@@ -257,8 +263,10 @@ fn a_policy_forbidden_stored_key_is_not_listed_or_fingerprinted() {
         None
     );
     let mut err = Vec::new();
-    let targets = crate::cmd::interactive::models::targets(&connect, &mut err).unwrap();
-    assert!(targets.iter().all(|t| t.provider != "ollama"));
+    let broker = CredentialBroker::new();
+    let targets =
+        crate::cmd::interactive::models::targets(&broker, &connect, "list", &mut err).unwrap();
+    assert!(targets.iter().all(|t| t.target.provider != "ollama"));
     assert!(!String::from_utf8_lossy(&err).contains(STORED));
 
     // Control: with the key allowed, the same entry is fingerprinted, and the value is not shown.
@@ -520,11 +528,12 @@ fn models_outcome(fx: &Fx, key: bool) -> Outcome {
     let (paths, env) = (fx.paths(), env_with(key));
     let c = connect_for(&paths, fx, &env);
     let mut err = Vec::new();
-    let found = models::targets(&c, &mut err).unwrap();
+    let broker = CredentialBroker::new();
+    let found = models::targets(&broker, &c, "list", &mut err).unwrap();
     // A subscription is listed by `list_subscriptions` instead of probed: allowed, no key.
-    match found.iter().find(|t| t.provider == "ollama") {
-        Some(t) => Outcome::Allowed {
-            keyed: t.key.is_some(),
+    match found.iter().find(|p| p.target.provider == "ollama") {
+        Some(p) => Outcome::Allowed {
+            keyed: p.target.key.is_some(),
         },
         None if String::from_utf8_lossy(&err).contains("ollama") => Outcome::Refused,
         None => Outcome::Allowed { keyed: false },
@@ -535,7 +544,8 @@ fn model_outcome(fx: &Fx, key: bool) -> Outcome {
     let (paths, env) = (fx.paths(), env_with(key));
     let c = connect_for(&paths, fx, &env);
     let (mut active, mut err) = (None, Vec::new());
-    models::activate(&c, "ollama/mock-1", &mut active, &mut err).unwrap();
+    let broker = CredentialBroker::new();
+    models::activate(&broker, &c, "ollama/mock-1", &mut active, &mut err).unwrap();
     if active.is_some() {
         Outcome::Allowed { keyed: key }
     } else {
@@ -675,4 +685,132 @@ fn a_turn_without_a_credential_store_is_refused() {
         base_url: "http://127.0.0.1:1/v1".into(),
     };
     assert!(matches!(turn_key(None, &active), Err(AppError::Config(_))));
+}
+
+/// A fixed-key fingerprint, so audit fields are checkable as `fp-` plus 24 characters.
+fn audit_key() -> crate::scanner::FingerprintKey {
+    crate::scanner::FingerprintKey::from_material(&[7u8; 32])
+}
+
+/// Binds the `ollama` local endpoint to `bound`, then returns a connect context for `providers`.
+fn bound_endpoint_connect<'a>(
+    fx: &'a Fx,
+    paths: &'a crate::config::AppPaths,
+    env: &'a dyn Fn(&str) -> Option<String>,
+    providers: BTreeMap<String, crate::config::ProviderEntry>,
+) -> Connect<'a> {
+    use crate::auth::local::LocalAuthMode;
+    use crate::auth::tests_local::{endpoint, record};
+    let ep = endpoint(
+        "ollama",
+        record(&fx.chat.base, LocalAuthMode::BearerToken, false),
+        true,
+    );
+    crate::credentials::local::save(paths, &ep).unwrap();
+    Connect {
+        providers,
+        paths,
+        http: &fx.http,
+        env,
+        session_keys: BTreeMap::new(),
+        subscription: None,
+    }
+}
+
+#[test]
+fn an_interactive_turn_denial_is_audited_with_its_fingerprint_and_no_secret() {
+    use crate::auth::tests_local::TOKEN;
+    let fx = Fx::new();
+    let paths = fx.paths();
+    let other = Mock::start(&MODELS);
+    let env = env_with(false);
+    let connect = bound_endpoint_connect(&fx, &paths, &env, BTreeMap::new());
+    let mut active = fx.active();
+    active.base_url = other.base.clone();
+    let broker = CredentialBroker::new().with_fingerprint_key(audit_key());
+    let mut err = Vec::new();
+    let usable = turn_target(&broker, Some(&connect), Some(&active), &mut err).unwrap();
+    assert!(usable.is_none(), "a foreign URL must be refused");
+
+    let audit = broker.audit();
+    let denial = audit
+        .iter()
+        .find(|r| r.action == "denied" && r.purpose == "turn")
+        .expect("the refused turn is audited");
+    assert_eq!(denial.provider, "ollama");
+    assert_eq!(denial.auth_type, "local_endpoint");
+    assert_eq!(denial.account_id, "none");
+    assert!(denial.cred_fingerprint.starts_with("fp-") && denial.cred_fingerprint.len() == 27);
+    let shown = format!("{audit:?} {}", String::from_utf8_lossy(&err));
+    assert!(!shown.contains(TOKEN), "{shown}");
+    assert!(fx.chat.heads().is_empty() && other.heads().is_empty());
+}
+
+#[test]
+fn an_interactive_refresh_refusal_is_audited_and_lists_nothing() {
+    let fx = Fx::new();
+    let paths = fx.paths();
+    let other = Mock::start(&MODELS);
+    let env = env_with(false);
+    let providers = BTreeMap::from([(
+        "ollama".to_owned(),
+        crate::config::ProviderEntry {
+            base_url: other.base.clone(),
+            device_url: None,
+            token_url: None,
+        },
+    )]);
+    let connect = bound_endpoint_connect(&fx, &paths, &env, providers);
+    let broker = CredentialBroker::new().with_fingerprint_key(audit_key());
+    let mut err = Vec::new();
+    let found = models::targets(&broker, &connect, "refresh", &mut err).unwrap();
+    assert!(found.is_empty(), "a refused provider is not probed");
+    let denial = broker
+        .audit()
+        .into_iter()
+        .find(|r| r.action == "denied" && r.purpose == "refresh")
+        .expect("the refused refresh is audited");
+    assert_eq!(denial.provider, "ollama");
+    assert!(denial.cred_fingerprint.starts_with("fp-"));
+    assert!(!String::from_utf8_lossy(&err).contains(crate::auth::tests_local::TOKEN));
+}
+
+#[test]
+fn an_interactive_probe_runs_under_a_lease_that_is_audited_and_released() {
+    let fx = Fx::new();
+    let paths = fx.paths();
+    let env = env_with(false);
+    // Keyless and loopback: the probe goes unauthenticated, so the lease carries no key.
+    let providers = BTreeMap::from([(
+        "ollama".to_owned(),
+        crate::config::ProviderEntry {
+            base_url: fx.chat.base.clone(),
+            device_url: None,
+            token_url: None,
+        },
+    )]);
+    let connect = Connect {
+        providers,
+        paths: &paths,
+        http: &fx.http,
+        env: &env,
+        session_keys: BTreeMap::new(),
+        subscription: None,
+    };
+    let broker = CredentialBroker::new().with_fingerprint_key(audit_key());
+    let mut err = Vec::new();
+    let probes = models::targets(&broker, &connect, "verify", &mut err).unwrap();
+    assert_eq!(probes.len(), 1, "{}", String::from_utf8_lossy(&err));
+    let seen =
+        models::under_lease(&broker, &probes[0], "verify", |t| Ok(t.provider.clone())).unwrap();
+    assert_eq!(seen, "ollama");
+    let audit = broker.audit();
+    let minted = audit
+        .iter()
+        .find(|r| r.action == "minted" && r.purpose == "verify")
+        .expect("the probe's lease is audited");
+    assert_eq!(minted.auth_type, "none");
+    assert!(audit
+        .iter()
+        .any(|r| r.action == "released" && r.purpose == "verify"));
 }

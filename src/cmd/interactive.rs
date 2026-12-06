@@ -12,8 +12,8 @@ use super::auth_subscription::{self, Seams};
 use super::exec::open_session;
 use crate::agent;
 use crate::auth::policy::{Resolved, Route};
-use crate::auth::AuthType;
-use crate::broker::{AuthorizedRequest, BrokerError, CredentialBroker};
+use crate::auth::{AccountId, AuthType};
+use crate::broker::{now_unix, CredentialBroker};
 use crate::cancel::{self, CancelFlag};
 use crate::catalog::scan;
 use crate::cli::{Cli, ModelRef, WorkMode};
@@ -54,9 +54,13 @@ pub(super) struct ChatTarget<'a> {
     pub key: Option<&'a SecretString>,
     /// What the auth policy chose for this turn, before any credential was used.
     pub route: Route,
+    /// The account that route was selected for, carried into the audit record of the turn's lease.
+    pub account: Option<&'a AccountId>,
 }
 
 pub(super) struct Settings<'a> {
+    /// The session's one broker: every turn, probe and connect check leases from it.
+    pub broker: &'a CredentialBroker,
     pub root: &'a Path,
     pub mode: WorkMode,
     pub max_turns: u32,
@@ -106,6 +110,7 @@ impl<F> ToolFn for F where F: FnMut(&mut ToolCtx, &ToolCall) -> Result<String, A
 
 /// The mutable state of one interactive session.
 struct Loop<'a> {
+    broker: &'a CredentialBroker,
     env: TurnEnv<'a>,
     transcript: Vec<Value>,
     connect: Option<Connect<'a>>,
@@ -118,6 +123,7 @@ impl<'a> Loop<'a> {
             .map(|c| super::exec::protected_dirs(c.paths))
             .unwrap_or_default();
         Self {
+            broker: settings.broker,
             env: TurnEnv {
                 root: settings.root,
                 mode: settings.mode,
@@ -154,20 +160,31 @@ impl<'a> Loop<'a> {
             },
             ("/connect", _) if self.connect.is_some() => {
                 let c = self.connect.as_mut().expect("checked above");
-                connect_command(c, &mut self.active, (input, out, err), self.env.cancel)?;
+                connect_command(
+                    (self.broker, c),
+                    &mut self.active,
+                    (input, out, err),
+                    self.env.cancel,
+                )?;
             }
             ("/refresh-models", arg) if self.connect.is_some() => {
                 let c = self.connect.as_ref().expect("checked above");
                 let probe = (self.env.cancel, self.active.as_ref());
-                models::refresh(c, arg.trim(), probe, (out, err))?;
+                models::refresh(self.broker, c, arg.trim(), probe, (out, err))?;
             }
             ("/verify-model", arg) if self.connect.is_some() => {
                 let c = self.connect.as_ref().expect("checked above");
-                models::verify(c, arg.trim(), self.env.cancel, (out, err))?;
+                models::verify(self.broker, c, arg.trim(), self.env.cancel, (out, err))?;
             }
             ("/models" | "/model", arg) if self.connect.is_some() => {
                 let c = self.connect.as_ref().expect("checked above");
-                models::run(c, arg.trim(), &mut self.active, (input, out, err))?;
+                models::run(
+                    self.broker,
+                    c,
+                    arg.trim(),
+                    &mut self.active,
+                    (input, out, err),
+                )?;
             }
             (cmd, _) if cmd.starts_with('/') => writeln!(err, "unknown command: {cmd}")?,
             _ => self.chat_line(text, (input, out, err), seams)?,
@@ -182,13 +199,14 @@ impl<'a> Loop<'a> {
         seams: (&mut impl ChatFn, &mut impl ToolFn),
     ) -> Result<(), AppError> {
         let (connect, active) = (self.connect.as_ref(), self.active.as_ref());
-        let Some((model, resolved)) = turn_target(connect, active, &mut *io.2)? else {
+        let Some((model, resolved)) = turn_target(self.broker, connect, active, &mut *io.2)? else {
             return Ok(());
         };
         let target = ChatTarget {
             active: model,
             key: resolved.key.as_ref(),
             route: resolved.route,
+            account: resolved.account.as_ref(),
         };
         chat_turn(&self.env, &target, text, &mut self.transcript, io, seams)
     }
@@ -217,8 +235,7 @@ fn chat_turn(
     let result = agent::run(
         transcript.clone(),
         text,
-        env.max_turns,
-        false,
+        (env.max_turns, false),
         env.cancel,
         out,
         |messages, on_delta| chat(target, messages, on_delta),
@@ -242,7 +259,7 @@ fn chat_turn(
 /// Runs `/connect`. A deleted credential clears the active model when it belonged to that
 /// provider; a changed endpoint refreshes the active model's base_url.
 fn connect_command(
-    c: &mut Connect,
+    (broker, c): (&CredentialBroker, &mut Connect),
     active: &mut Option<ActiveModel>,
     io: Io,
     cancel: &CancelFlag,
@@ -251,7 +268,12 @@ fn connect_command(
         |a: &ActiveModel, c: &Connect| provider::resolve_base_url(&a.provider, &c.providers).ok();
     let before = active.as_ref().and_then(|a| resolved(a, c));
     let (input, out, err) = io;
-    let deleted = connect::run(c, (input, out, &mut *err), (cancel, active.as_ref()))?;
+    let deleted = connect::run(
+        broker,
+        c,
+        (input, out, &mut *err),
+        (cancel, active.as_ref()),
+    )?;
     if let Some(gone) = deleted.filter(|g| active.as_ref().is_some_and(|a| &a.provider == g)) {
         *active = None;
         config::clear_default_model_of(&c.paths.config_file, &gone)?;
@@ -388,6 +410,7 @@ fn next_line(input: &mut impl BufRead, cancel: &CancelFlag) -> Result<Option<Str
 
 /// The model and credential for this turn; with none to use, says why on `err` and returns `None`.
 fn turn_target<'a>(
+    broker: &CredentialBroker,
     connect: Option<&Connect>,
     active: Option<&'a ActiveModel>,
     err: &mut dyn Write,
@@ -396,7 +419,10 @@ fn turn_target<'a>(
         writeln!(err, "no model selected — run /models first")?;
         return Ok(None);
     };
-    match turn_key(connect, model) {
+    let decided = broker.decide(&model.provider, &model.base_url, "turn", || {
+        turn_key(connect, model)
+    });
+    match decided {
         Ok(resolved) => {
             for line in resolved.fallback_notices() {
                 writeln!(err, "{line}")?;
@@ -421,8 +447,6 @@ fn turn_key(connect: Option<&Connect>, model: &ActiveModel) -> Result<Resolved, 
         )));
     };
     let resolved = connect::resolve(c, &model.provider, Some(&model.model))?;
-    // The turn's token only goes to the endpoint it was read for, never the model's own URL.
-    resolved.check_destination(&model.provider, &model.base_url)?;
     // A subscription is reached through the vendor CLI: there is no key to demand.
     let subscribed = resolved.route == Route::Credential(AuthType::CliSubscription);
     if resolved.key.is_none() && !subscribed && model.base_url.starts_with("https://") {
@@ -432,17 +456,6 @@ fn turn_key(connect: Option<&Connect>, model: &ActiveModel) -> Result<Resolved, 
         )));
     }
     Ok(resolved)
-}
-
-/// One chat turn's authorization on the session broker. The key was read fresh for this turn, so
-/// a removed key is dropped from the broker. A revoked key is never read, so it never gets here.
-fn authorize_turn(
-    broker: &mut CredentialBroker,
-    provider: &str,
-    key: Option<&SecretString>,
-) -> Result<Option<AuthorizedRequest>, BrokerError> {
-    broker.sync(provider, key);
-    broker.authorize_if_present(provider, "chat")
 }
 
 /// Startup notices on stderr: the session id when new, and one hint while no model is chosen.
@@ -512,13 +525,22 @@ pub(super) struct ChatEnv<'a> {
 /// CLI for a subscription (never started otherwise), else over HTTP through the session broker.
 pub(super) fn chat_once(
     env: &ChatEnv,
-    broker: &mut CredentialBroker,
+    broker: &CredentialBroker,
     target: &ChatTarget,
     messages: &Value,
     on_delta: &mut dyn FnMut(&str) -> Result<(), AppError>,
 ) -> Result<ChatTurn, AppError> {
     let active = target.active;
     if target.route == Route::Credential(AuthType::CliSubscription) {
+        let lease = broker.mint(
+            target.route,
+            target.key,
+            &active.provider,
+            target.account,
+            "chat",
+        )?;
+        lease.ensure_live(now_unix())?;
+        lease.delegate()?;
         let model = (&*active.provider, &*active.model);
         let turn =
             auth_subscription::chat_turn(env.paths, env.subscription, model, messages, on_delta)?;
@@ -537,22 +559,30 @@ pub(super) fn chat_once(
     scan::chat_recorded(&env.paths.athena_home, id, &active.model, on_delta, send)
 }
 
-/// One chat request through the session broker, with the turn's key.
+/// One HTTP chat request. The broker mints the turn's lease from the decided route and key, and
+/// the lease is checked live right before the request goes out.
 fn broker_chat(
-    broker: &mut CredentialBroker,
+    broker: &CredentialBroker,
     route_for: &provider::Agents,
     (cancel, tool_schemas): (&CancelFlag, &Value),
     target: &ChatTarget,
     messages: &Value,
     on_delta: &mut dyn FnMut(&str) -> Result<(), AppError>,
 ) -> Result<ChatTurn, AppError> {
-    let auth = authorize_turn(broker, &target.active.provider, target.key)?;
     let active = &target.active;
+    let lease = broker.mint(
+        target.route,
+        target.key,
+        &active.provider,
+        target.account,
+        "chat",
+    )?;
+    lease.ensure_live(now_unix())?;
     provider::stream_chat_with(
         &route_for
             .route(&active.provider, &active.base_url)?
             .with_cancel(cancel),
-        auth.as_ref().map(|a| a.secret()),
+        lease.http_key()?,
         &active.model,
         messages,
         Some(tool_schemas),
@@ -583,7 +613,7 @@ pub fn run(cli: &Cli) -> Result<(), AppError> {
     // One broker for the whole session, so revocation and the concurrency limit outlive a turn.
     // The fingerprint key is derived from the vault on first use, not here (zero-I/O startup).
     scanner::use_vault_home(&paths.athena_home);
-    let mut broker = CredentialBroker::new();
+    let broker = CredentialBroker::new();
     let (mut stdout, mut stderr) = (std::io::stdout().lock(), std::io::stderr());
     announce_start(is_new, &id, active.is_some(), &mut stderr)?;
     let search_path = std::env::var_os("PATH").unwrap_or_default();
@@ -598,6 +628,7 @@ pub fn run(cli: &Cli) -> Result<(), AppError> {
     };
     let mut input = stdin_reader(&cancel);
     let settings = Settings {
+        broker: &broker,
         root: &root,
         mode: config.mode,
         max_turns: config.max_turns,
@@ -616,7 +647,7 @@ pub fn run(cli: &Cli) -> Result<(), AppError> {
         tool_schemas: &tool_schemas,
     };
     let chat = |target: &ChatTarget, messages: &Value, on_delta: &mut dyn FnMut(&str) -> _| {
-        chat_once(&chat_env, &mut broker, target, messages, on_delta)
+        chat_once(&chat_env, &broker, target, messages, on_delta)
     };
     run_loop(
         &mut input,

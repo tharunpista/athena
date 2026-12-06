@@ -6,6 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
 use crate::scanner::FingerprintKey;
 
 const MAX_PROVIDER_ID: usize = 64;
@@ -298,6 +299,7 @@ impl CredentialRef {
 
     /// Fingerprints `secret` with the existing HMAC helper when a key is available. The secret
     /// is only read here and is not stored.
+    #[cfg(test)]
     pub fn from_secret(
         provider: AuthProviderId,
         account: AccountId,
@@ -309,6 +311,7 @@ impl CredentialRef {
         Self::new(provider, account, auth_type, &fp)
     }
 
+    #[cfg(test)]
     pub fn display_fingerprint(&self) -> &str {
         &self.display_fingerprint
     }

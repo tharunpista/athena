@@ -4,12 +4,13 @@ use std::io::Write;
 
 use crate::auth::policy::{self, Refusal, Request, Route};
 use crate::auth::subscription::{listed_models, ADAPTERS};
-use crate::auth::{AuthError, AuthProviderId, AuthType};
+use crate::auth::{AuthError, AuthProviderId};
+use crate::broker::{now_unix, CredentialBroker, Lease, LeaseKind};
 use crate::cancel::CancelFlag;
 use crate::catalog::scan;
 use crate::catalog::{ProbeConfig, Target};
 use crate::cli::Cli;
-use crate::config::{process_env, AppPaths, Config, Env};
+use crate::config::{process_env, AppPaths, Config, Env, SecretString};
 use crate::credentials;
 use crate::error::AppError;
 use crate::provider;
@@ -86,58 +87,66 @@ fn request_key(
     policy::resolve(paths, &process_env, agent, &request)
 }
 
-/// What the subscription entitles, when the policy routes `name` to one. It is listed from the
-/// stored entitlement: no key exists, and no HTTP request is made.
-fn entitled_models(
-    resolved: &policy::Resolved,
-    name: &str,
-    paths: &AppPaths,
-) -> Result<Option<Vec<String>>, AppError> {
-    if resolved.route != Route::Credential(AuthType::CliSubscription) {
-        return Ok(None);
-    }
+/// What the subscription entitles, for a provider whose lease is a CLI delegation. It is listed from
+/// the stored entitlement: no key exists, and no HTTP request is made.
+fn entitled_models(name: &str, paths: &AppPaths) -> Result<Vec<String>, AppError> {
     let id = AuthProviderId::new(name)?;
     let selected = credentials::subscription::selected(paths, &id)?;
-    Ok(Some(selected.map_or_else(Vec::new, |(_, ent)| {
-        listed_models(&ADAPTERS, &id, &ent)
-    })))
+    Ok(selected.map_or_else(Vec::new, |(_, ent)| listed_models(&ADAPTERS, &id, &ent)))
+}
+
+/// Mints the lease for a model listing or probe through the broker, after the policy decision.
+fn probe_lease(
+    broker: &CredentialBroker,
+    agent: &provider::Agents,
+    (name, base_url, paths): (&str, &str, &AppPaths),
+    purpose: &str,
+) -> Result<Lease, AppError> {
+    broker.acquire(name, base_url, purpose, || request_key(agent, name, paths))
 }
 
 fn list_one(
+    broker: &CredentialBroker,
     agent: &provider::Agents,
     config: &Config,
     paths: &AppPaths,
     name: &str,
 ) -> Result<Vec<String>, AppError> {
     let base_url = provider::resolve_base_url(name, &config.providers)?;
-    let resolved = request_key(agent, name, paths)?;
-    if let Some(models) = entitled_models(&resolved, name, paths)? {
-        return Ok(models);
+    let lease = probe_lease(broker, agent, (name, &base_url, paths), "list")?;
+    if lease.kind() == LeaseKind::CliDelegation {
+        lease.delegate()?;
+        return entitled_models(name, paths);
     }
-    resolved.check_destination(name, &base_url)?;
-    let key = resolved.key;
+    lease.ensure_live(now_unix())?;
+    let key = lease.http_key()?;
     // No key means no request: https providers fail here, local http ones go unauthenticated.
     super::exec::check_credential(name, &base_url, key.is_some())?;
-    provider::list_models_with(&agent.route(name, &base_url)?, key.as_ref())
+    provider::list_models_with(&agent.route(name, &base_url)?, key)
 }
 
 /// `--refresh`: live semantic verification, then an atomic cache update. Counts only.
 fn refresh_one(
+    broker: &CredentialBroker,
     agent: &provider::Agents,
     config: &Config,
     paths: &AppPaths,
     name: &str,
 ) -> Result<String, AppError> {
     let base_url = provider::resolve_base_url(name, &config.providers)?;
-    let resolved = request_key(agent, name, paths)?;
-    if let Some(models) = entitled_models(&resolved, name, paths)? {
+    let lease = probe_lease(broker, agent, (name, &base_url, paths), "refresh")?;
+    if lease.kind() == LeaseKind::CliDelegation {
+        lease.delegate()?;
+        let models = entitled_models(name, paths)?;
         return Ok(format!(
             "{name}: subscription, {} entitled, nothing probed",
             models.len()
         ));
     }
-    resolved.check_destination(name, &base_url)?;
-    let key = resolved.key;
+    lease.ensure_live(now_unix())?;
+    let key = lease
+        .http_key()?
+        .map(|k| SecretString::new(k.expose().to_owned()));
     super::exec::check_credential(name, &base_url, key.is_some())?;
     let target = Target {
         provider: name.to_owned(),
@@ -168,13 +177,14 @@ fn refresh_one(
 fn query_one(
     refresh: bool,
     several: bool,
+    broker: &CredentialBroker,
     (agent, config, paths): (&provider::Agents, &Config, &AppPaths),
     name: &str,
 ) -> Result<Vec<String>, AppError> {
     if refresh {
-        return refresh_one(agent, config, paths, name).map(|line| vec![line]);
+        return refresh_one(broker, agent, config, paths, name).map(|line| vec![line]);
     }
-    let ids = list_one(agent, config, paths, name)?;
+    let ids = list_one(broker, agent, config, paths, name)?;
     Ok(ids
         .into_iter()
         .map(|id| if several { format!("{name}/{id}") } else { id })
@@ -191,9 +201,10 @@ pub fn run(cli: &Cli, requested: Option<&str>, refresh: bool) -> Result<(), AppE
     let several = targets.len() > 1;
     let mut failed = 0;
     let agent = provider::Agents::new(config.timeout_secs);
+    let broker = CredentialBroker::new();
     let mut out = std::io::stdout();
     for name in &targets {
-        match query_one(refresh, several, (&agent, &config, &paths), name) {
+        match query_one(refresh, several, &broker, (&agent, &config, &paths), name) {
             Ok(lines) => {
                 for line in lines {
                     writeln!(out, "{line}")?;
@@ -271,7 +282,8 @@ base_url = \"https://api.acme.test/v1\"
 ";
         let (config, paths) = setup(&unique_dir("nokey"), toml);
         let agent = provider::Agents::new(1);
-        let err = list_one(&agent, &config, &paths, "acme-nokey").unwrap_err();
+        let broker = CredentialBroker::new();
+        let err = list_one(&broker, &agent, &config, &paths, "acme-nokey").unwrap_err();
         // An unregistered id never gets an unauthenticated route: the policy refuses it.
         assert!(
             err.to_string()
@@ -312,7 +324,9 @@ base_url = \"{}\"
         );
         let (config, paths) = setup(&dir, &toml);
         let agent = provider::Agents::new(5);
-        let line = refresh_one(&agent, &config, &paths, "ollama").map_err(|e| e.to_string());
+        let broker = CredentialBroker::new();
+        let line =
+            refresh_one(&broker, &agent, &config, &paths, "ollama").map_err(|e| e.to_string());
         let _ = std::fs::remove_dir_all(&dir);
         line
     }
@@ -366,7 +380,8 @@ base_url = \"{}\"
         stored::save_entitlement(&rig.paths(), (&ids.0, &ids.1), &ent).unwrap();
         let (config, _) = setup(&rig.home.0, "");
         let agent = provider::Agents::new(1);
-        let listed = list_one(&agent, &config, &rig.paths(), "anthropic").unwrap();
+        let broker = CredentialBroker::new();
+        let listed = list_one(&broker, &agent, &config, &rig.paths(), "anthropic").unwrap();
         assert_eq!(
             listed,
             [
@@ -376,7 +391,8 @@ base_url = \"{}\"
                 "claude-haiku-5-5"
             ]
         );
-        let line = refresh_one(&agent, &config, &rig.paths(), "anthropic").unwrap();
+        let broker = CredentialBroker::new();
+        let line = refresh_one(&broker, &agent, &config, &rig.paths(), "anthropic").unwrap();
         assert!(line.starts_with("anthropic: subscription"), "{line}");
     }
 }

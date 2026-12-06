@@ -43,8 +43,7 @@ fn drive(turns: Vec<ChatTurn>, max_turns: u32, json: bool) -> Driven {
     let result = run(
         Vec::new(),
         "go",
-        max_turns,
-        json,
+        (max_turns, json),
         &CancelFlag::new(),
         &mut out,
         |messages, on_delta| {
@@ -94,8 +93,7 @@ fn exhaustion_keeps_every_completed_turn_and_drops_the_unanswered_request() {
     let outcome = run(
         Vec::new(),
         "go",
-        2,
-        false,
+        (2, false),
         &CancelFlag::new(),
         &mut out,
         |_, _| Ok(tool_turn("")),
@@ -134,8 +132,7 @@ fn approval_blocked_aborts_the_loop() {
     let result = run(
         Vec::new(),
         "go",
-        5,
-        false,
+        (5, false),
         &CancelFlag::new(),
         &mut out,
         |_, _| Ok(tool_turn("")),
@@ -155,8 +152,7 @@ fn resumed_run_sends_prior_messages_then_the_new_prompt_in_order() {
     let finished = run(
         prior.clone(),
         "second",
-        5,
-        false,
+        (5, false),
         &CancelFlag::new(),
         &mut out,
         |messages, on_delta| {
@@ -189,8 +185,7 @@ fn pre_cancelled_run_makes_no_model_call() {
     let result = run(
         Vec::new(),
         "go",
-        5,
-        false,
+        (5, false),
         &cancel,
         &mut out,
         |_, _| {
@@ -211,8 +206,7 @@ fn cancel_during_the_first_turn_discards_the_partial_answer() {
     let result = run(
         Vec::new(),
         "go",
-        5,
-        false,
+        (5, false),
         &cancel,
         &mut out,
         |_, on_delta| {
@@ -236,8 +230,7 @@ fn cancel_after_the_turn_returns_skips_tools() {
     let result = run(
         Vec::new(),
         "go",
-        5,
-        false,
+        (5, false),
         &cancel,
         &mut out,
         |_, _| {
@@ -260,8 +253,7 @@ fn a_planted_key_blocks_the_request_before_any_chat_call() {
     let result = run(
         Vec::new(),
         "use this key sk-test-0001-abcdef please",
-        3,
-        false,
+        (3, false),
         &CancelFlag::new(),
         &mut out,
         |_, _| {
@@ -285,8 +277,7 @@ fn a_key_returned_by_a_tool_blocks_the_next_request() {
     let result = run(
         Vec::new(),
         "go",
-        5,
-        false,
+        (5, false),
         &CancelFlag::new(),
         &mut out,
         |_, _| {

@@ -127,7 +127,9 @@ struct Out {
 /// Drives the loop with scripted `input`, scripted chat results and a tool that records the mode.
 fn drive(input: &str, turns: Vec<Result<ChatTurn, AppError>>, mode: WorkMode) -> Out {
     let fx = Fixture::new("drive");
+    let broker = CredentialBroker::new();
     let settings = Settings {
+        broker: &broker,
         root: &fx.dir,
         mode,
         max_turns: 4,
@@ -332,7 +334,9 @@ fn manual_approval_reads_the_shared_reader() {
     let root = fx.dir.canonicalize().unwrap();
     // The credential home is protected from tool writes, so it must not be the work root.
     let home_rig = Rig::new(&fx.dir.join("home"));
+    let broker = CredentialBroker::new();
     let settings = Settings {
+        broker: &broker,
         root: &root,
         mode: WorkMode::Manual,
         max_turns: 4,
@@ -365,7 +369,9 @@ fn manual_approval_reads_the_shared_reader() {
 /// Runs one chat turn whose model streams `streamed` and then fails with `fail()`.
 fn stream_then_fail(streamed: &str, fail: fn() -> AppError) -> Out {
     let fx = Fixture::new("fresh-line");
+    let broker = CredentialBroker::new();
     let settings = Settings {
+        broker: &broker,
         root: &fx.dir,
         mode: WorkMode::Auto,
         max_turns: 4,
@@ -459,7 +465,9 @@ fn pre_cancelled_loop_reads_no_input_and_makes_no_model_call() {
     let fx = Fixture::new("cancel");
     let cancel = CancelFlag::new();
     cancel.cancel();
+    let broker = CredentialBroker::new();
     let settings = Settings {
+        broker: &broker,
         root: &fx.dir,
         mode: WorkMode::Auto,
         max_turns: 4,
@@ -498,7 +506,9 @@ fn pre_cancelled_loop_reads_no_input_and_makes_no_model_call() {
 fn cancel_during_a_blocking_read_stops_before_the_turn_and_keeps_the_saved_transcript() {
     let fx = Fixture::new("cancel-read");
     let cancel = CancelFlag::new();
+    let broker = CredentialBroker::new();
     let settings = Settings {
+        broker: &broker,
         root: &fx.dir,
         mode: WorkMode::Auto,
         max_turns: 4,
@@ -538,7 +548,9 @@ two
 fn cancel_while_the_reader_is_blocked_returns_cancelled_within_a_second() {
     let fx = Fixture::new("cancel-blocked");
     let cancel = CancelFlag::new();
+    let broker = CredentialBroker::new();
     let settings = Settings {
+        broker: &broker,
         root: &fx.dir,
         mode: WorkMode::Auto,
         max_turns: 4,
@@ -725,7 +737,9 @@ mod connect_tests {
         std::fs::create_dir_all(&home).unwrap();
         seed(&paths);
         let http = provider::Agents::new(5);
+        let broker = CredentialBroker::new();
         let settings = Settings {
+            broker: &broker,
             root: &fx.dir,
             mode: WorkMode::Auto,
             max_turns: 4,
@@ -1674,7 +1688,9 @@ mod first_run_tests {
         let mut cursor = Cursor::new(input.as_bytes().to_vec());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         announce_start(true, "s1", active.is_some(), &mut err).unwrap();
+        let broker = CredentialBroker::new();
         let settings = Settings {
+            broker: &broker,
             root: &fx.dir,
             mode: WorkMode::Auto,
             max_turns: 4,
@@ -1830,7 +1846,9 @@ mod lifecycle_tests {
         let http = provider::Agents::new(5);
         let (mut out, mut err) = (Vec::new(), Vec::new());
         announce_start(true, "s1", active.is_some(), &mut err).unwrap();
+        let broker = CredentialBroker::new();
         let settings = Settings {
+            broker: &broker,
             root: &fx.dir,
             mode: WorkMode::Auto,
             max_turns: 4,
@@ -1848,7 +1866,7 @@ mod lifecycle_tests {
                 subscription: None,
             }),
         };
-        let mut broker = CredentialBroker::new();
+        let broker = CredentialBroker::new();
         let (cancel, schemas) = (CancelFlag::new(), tools::schemas());
         run_loop(
             &mut Cursor::new(input.as_bytes().to_vec()),
@@ -1857,7 +1875,7 @@ mod lifecycle_tests {
             settings,
             |t, messages, on_delta| {
                 let seams = (&cancel, &schemas);
-                broker_chat(&mut broker, &http, seams, t, messages, on_delta)
+                broker_chat(&broker, &http, seams, t, messages, on_delta)
             },
             |_, _| Ok(String::new()),
         )
@@ -1960,29 +1978,25 @@ mod lifecycle_tests {
 #[test]
 fn session_broker_keeps_limits_across_turns() {
     let key = SecretString::new("sk-test-0001-abcdef".into());
-    let mut broker = CredentialBroker::with_limit(1);
-    // Turn 1: authorized and still in flight.
-    let held = authorize_turn(&mut broker, "acme", Some(&key))
-        .unwrap()
+    let route = crate::auth::policy::Route::Credential(crate::auth::AuthType::ApiKey);
+    let broker = CredentialBroker::with_limits(1, 16);
+    // Turn 1: minted and still in flight.
+    let held = broker
+        .mint(route, Some(&key), "acme", None, "chat")
         .unwrap();
-    // Turn 2 (same session): the limit still counts turn 1's request.
-    assert_eq!(
-        authorize_turn(&mut broker, "acme", Some(&key))
-            .err()
-            .unwrap(),
-        BrokerError::TooManyRequests
-    );
+    // Turn 2 (same session): the limit still counts turn 1's lease.
+    let refused = broker
+        .mint(route, Some(&key), "acme", None, "chat")
+        .err()
+        .unwrap();
+    assert!(refused.to_string().contains("too many"), "{refused}");
     drop(held);
-    assert!(authorize_turn(&mut broker, "acme", Some(&key))
-        .unwrap()
-        .is_some());
-    // The key was removed: nothing is sent with it.
-    assert!(authorize_turn(&mut broker, "acme", None).unwrap().is_none());
+    assert!(broker.mint(route, Some(&key), "acme", None, "chat").is_ok());
+    // The key was removed: no lease is minted for a key route without one.
+    assert!(broker.mint(route, None, "acme", None, "chat").is_err());
     // A new session starts clean.
-    let mut fresh = CredentialBroker::with_limit(1);
-    assert!(authorize_turn(&mut fresh, "acme", Some(&key))
-        .unwrap()
-        .is_some());
+    let fresh = CredentialBroker::with_limits(1, 16);
+    assert!(fresh.mint(route, Some(&key), "acme", None, "chat").is_ok());
 }
 
 #[test]
@@ -2012,7 +2026,8 @@ fn a_persisted_revocation_keeps_the_key_away_from_the_broker_path() {
         base_url: "http://127.0.0.1:9/v1".into(),
     };
     let mut err = Vec::new();
-    let usable = turn_target(Some(&c), Some(&active), &mut err).unwrap();
+    let broker = CredentialBroker::new();
+    let usable = turn_target(&broker, Some(&c), Some(&active), &mut err).unwrap();
     assert!(
         usable.is_some_and(|(_, r)| r.key.is_some()),
         "sanity: usable before revoking"
@@ -2021,7 +2036,7 @@ fn a_persisted_revocation_keeps_the_key_away_from_the_broker_path() {
     let (id, account) = (AuthProviderId::new("ollama").unwrap(), AccountId::default());
     let fp = crate::scanner::FingerprintKey::unkeyed();
     crate::credentials::revoke_credential(&paths, &fp, &id, &account).unwrap();
-    let revoked = turn_target(Some(&c), Some(&active), &mut err).unwrap();
+    let revoked = turn_target(&broker, Some(&c), Some(&active), &mut err).unwrap();
     assert!(revoked.is_none(), "a revoked key must not reach the broker");
     let shown = String::from_utf8(err).unwrap();
     assert!(

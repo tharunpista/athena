@@ -72,12 +72,10 @@ pub struct Outcome {
 /// Calls the model at most `max_turns` times. Each tool call is executed by `run_tool`, whose
 /// `Err` (a blocked approval) aborts the run. A set `cancel` flag aborts with `Cancelled`
 /// before anything else is returned or saved.
-#[allow(clippy::too_many_arguments)]
 pub fn run(
     prior: Vec<Value>,
     prompt: &str,
-    max_turns: u32,
-    json_mode: bool,
+    (max_turns, json_mode): (u32, bool),
     cancel: &CancelFlag,
     out: &mut dyn Write,
     mut chat: impl FnMut(

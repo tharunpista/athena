@@ -436,10 +436,20 @@ fn a_string_saved_credential_is_found_by_the_typed_api_and_matches_the_broker_re
         Some(&fp),
         found.expose(),
     );
-    let mut broker = CredentialBroker::new().with_fingerprint_key(fp.clone());
-    let from_broker = broker.add_for(&id, &found, None);
-    assert_eq!(from_broker, typed);
-    assert_eq!(broker.credential_ref("openai"), Some(typed.clone()));
+    let broker = CredentialBroker::new().with_fingerprint_key(fp.clone());
+    let _lease = broker
+        .mint(
+            crate::auth::policy::Route::Credential(AuthType::ApiKey),
+            Some(&found),
+            "openai",
+            None,
+            "chat",
+        )
+        .unwrap();
+    assert_eq!(
+        broker.audit()[0].cred_fingerprint,
+        typed.display_fingerprint()
+    );
     assert_ne!(typed.display_fingerprint(), "fp-unkeyed");
     assert_eq!(typed.display_fingerprint(), fp.display(secret));
     assert!(!format!("{typed} {typed:?}").contains(secret));

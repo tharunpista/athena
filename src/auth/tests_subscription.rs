@@ -491,3 +491,32 @@ fn nothing_secret_appears_in_entitlement_debug_display_or_json() {
         "model is not entitled by this subscription"
     );
 }
+
+#[test]
+fn codex_and_gemini_listings_show_concrete_names_filtered_by_entitlement() {
+    use super::subscription::{listed_models, ADAPTERS};
+    let mut ent = entitlement();
+    let openai = AuthProviderId::new("openai").unwrap();
+    ent.models = vec!["gpt-*".into()];
+    assert_eq!(
+        listed_models(&ADAPTERS, &openai, &ent),
+        ["gpt-5.5", "gpt-5.3-codex"]
+    );
+    ent.models = vec!["gpt-5.5".into()];
+    assert_eq!(listed_models(&ADAPTERS, &openai, &ent), ["gpt-5.5"]);
+
+    let gemini = AuthProviderId::new("gemini").unwrap();
+    ent.models = vec!["gemini-2.5-*".into()];
+    let listed = listed_models(&ADAPTERS, &gemini, &ent);
+    assert_eq!(
+        listed,
+        [
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite"
+        ]
+    );
+    assert!(listed.iter().all(|m| !m.contains('*')), "{listed:?}");
+    ent.models = vec!["claude-*".into()];
+    assert!(listed_models(&ADAPTERS, &gemini, &ent).is_empty());
+}

@@ -41,7 +41,9 @@ fn drive_with(rig: &Rig, seams: &Seams, input: &str) -> Said {
         session_keys: BTreeMap::new(),
         subscription: Some(seams),
     };
+    let broker = CredentialBroker::new();
     let settings = Settings {
+        broker: &broker,
         root: &rig.work.0,
         mode: WorkMode::Manual,
         max_turns: 4,

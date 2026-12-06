@@ -7,7 +7,8 @@ use super::connect::{ask, env_source, resolve};
 use super::{ActiveModel, Connect};
 use crate::auth::policy::{self, Request, Route};
 use crate::auth::subscription::{listed_models, ADAPTERS};
-use crate::auth::{AuthProviderId, AuthType};
+use crate::auth::{AccountId, AuthProviderId, AuthType};
+use crate::broker::{now_unix, CredentialBroker};
 use crate::cancel::CancelFlag;
 use crate::catalog::cache::{cache_path, Cache, Lookup};
 use crate::catalog::scan::{self, entry_code, tags};
@@ -25,6 +26,7 @@ const NO_PROVIDERS: &str = "no providers connected — run /connect first";
 /// Validates `raw`, saves it as the default model and makes it active. Bad input, or a provider
 /// that needs a credential and has no usable one (missing, revoked, expired), changes nothing.
 pub(super) fn activate(
+    broker: &CredentialBroker,
     c: &Connect,
     raw: &str,
     active: &mut Option<ActiveModel>,
@@ -38,8 +40,12 @@ pub(super) fn activate(
         Ok(url) => url,
         Err(e) => return Ok(writeln!(err, "athena: {e}")?),
     };
-    // The policy decides first; a subscription runs through the vendor CLI and has no key.
-    match resolve(c, &parsed.provider, Some(&parsed.model)) {
+    // The policy decides first, through the broker; a subscription runs through the vendor CLI and
+    // has no key.
+    let decided = broker.decide(&parsed.provider, &base_url, "activate", || {
+        resolve(c, &parsed.provider, Some(&parsed.model))
+    });
+    match decided {
         Ok(r)
             if r.key.is_none()
                 && r.route != Route::Credential(AuthType::CliSubscription)
@@ -77,9 +83,22 @@ fn is_connected(c: &Connect, stored: &std::collections::BTreeSet<String>, name: 
         || env_source(c, name).is_some()
 }
 
-/// One target per connected provider. The vault is read once; a provider that cannot be reached
-/// without a credential is reported by code and skipped.
-pub(super) fn targets(c: &Connect, err: &mut dyn Write) -> Result<Vec<Target>, AppError> {
+/// A connected provider's request, decided by the broker: its target and the route and account the
+/// policy chose. A probe mints its lease from these fields when it runs.
+pub(super) struct Probe {
+    pub target: Target,
+    route: Route,
+    account: Option<AccountId>,
+}
+
+/// One probe per connected provider. Every decision is audited through `broker` under `purpose`;
+/// a provider that cannot be reached without a credential is reported by code and skipped.
+pub(super) fn targets(
+    broker: &CredentialBroker,
+    c: &Connect,
+    purpose: &str,
+    err: &mut dyn Write,
+) -> Result<Vec<Probe>, AppError> {
     credentials::note_generic_key_ignored(c.env, err);
     let stored = match credentials::key_presence(c.paths) {
         Ok(stored) => stored,
@@ -97,46 +116,68 @@ pub(super) fn targets(c: &Connect, err: &mut dyn Write) -> Result<Vec<Target>, A
                 continue;
             }
         };
-        let resolved = match resolve(c, &name, None) {
+        let decided = broker.decide(&name, &base_url, purpose, || resolve(c, &name, None));
+        let resolved = match decided {
             Ok(resolved) => resolved,
             Err(e) => {
                 writeln!(err, "{name}: {e}")?;
                 continue;
             }
         };
-        if let Err(e) = resolved.check_destination(&name, &base_url) {
-            writeln!(err, "{name}: {e}")?;
-            continue;
-        }
         // A subscription is listed by `list_subscriptions`, not probed over HTTP.
         if resolved.route == Route::Credential(AuthType::CliSubscription) {
             continue;
         }
-        let key = resolved.key;
+        let (route, account, key) = (resolved.route, resolved.account, resolved.key);
         if key.is_none() && needs_key(&base_url) {
             writeln!(err, "{name}: NoCredential")?;
             continue;
         }
-        out.push(Target {
-            provider: name,
-            base_url,
-            key,
+        out.push(Probe {
+            target: Target {
+                provider: name,
+                base_url,
+                key,
+            },
+            route,
+            account,
         });
     }
     Ok(out)
 }
 
+/// Runs `probe` under a lease minted for it: the lease is checked live and holds its slot until
+/// `probe` returns, and the probe's key copy is dropped with it.
+pub(super) fn under_lease<T>(
+    broker: &CredentialBroker,
+    probe: &Probe,
+    purpose: &str,
+    run: impl FnOnce(&Target) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let target = &probe.target;
+    let lease = broker.mint(
+        probe.route,
+        target.key.as_ref(),
+        &target.provider,
+        probe.account.as_ref(),
+        purpose,
+    )?;
+    lease.ensure_live(now_unix())?;
+    run(target)
+}
+
 /// Each target's cached models; a miss is skipped. In an expired listing a `Verified` or `Slow`
 /// verdict is stale, so that model is back to ready; failed ones stay failed.
-fn cached(c: &Connect, targets: &[Target]) -> Vec<(String, Vec<ModelEntry>)> {
+fn cached(c: &Connect, probes: &[Probe]) -> Vec<(String, Vec<ModelEntry>)> {
     let home = &c.paths.athena_home;
     let (fp, cache, now) = (
         scan::fp_key(home),
         Cache::load(&cache_path(home)),
         scan::now_unix(),
     );
-    targets
+    probes
         .iter()
+        .map(|p| &p.target)
         .filter_map(
             |t| match cache.lookup(&scan::cache_key(&fp, t), now, false) {
                 Lookup::Fresh(models) => Some((t.provider.clone(), models)),
@@ -187,11 +228,11 @@ fn status_tag(m: &ModelEntry) -> String {
 /// ready), printed grouped by provider.
 fn list_verified(
     c: &Connect,
-    targets: &[Target],
+    probes: &[Probe],
     out: &mut dyn Write,
 ) -> Result<Vec<String>, AppError> {
     let mut entries = Vec::new();
-    for (name, models) in cached(c, targets) {
+    for (name, models) in cached(c, probes) {
         let mut good: Vec<&ModelEntry> = models.iter().filter(|m| selectable(m)).collect();
         good.sort_by_key(|m| match m.state {
             State::Verified => 0,
@@ -246,8 +287,13 @@ fn list_subscriptions(c: &Connect, out: &mut dyn Write) -> Result<bool, AppError
 }
 
 /// Models that are not verified, unavailable or retired, each with a fixed code.
-fn failed(c: &Connect, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), AppError> {
-    let targets = targets(c, err)?;
+fn failed(
+    broker: &CredentialBroker,
+    c: &Connect,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), AppError> {
+    let targets = targets(broker, c, "list", err)?;
     let mut any = false;
     for (name, models) in cached(c, &targets) {
         for m in models.iter().filter(|m| !selectable(m)) {
@@ -262,17 +308,18 @@ fn failed(c: &Connect, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), A
 }
 
 pub(super) fn run(
+    broker: &CredentialBroker,
     c: &Connect,
     arg: &str,
     active: &mut Option<ActiveModel>,
     (input, out, err): Io,
 ) -> Result<(), AppError> {
     match arg {
-        "--failed" => return failed(c, out, err),
+        "--failed" => return failed(broker, c, out, err),
         "" => {}
-        _ => return activate(c, arg, active, err),
+        _ => return activate(broker, c, arg, active, err),
     }
-    let targets = targets(c, err)?;
+    let targets = targets(broker, c, "list", err)?;
     let subscribed = list_subscriptions(c, out)?;
     if targets.is_empty() && !subscribed {
         return Ok(writeln!(err, "{NO_PROVIDERS}")?);
@@ -297,16 +344,17 @@ pub(super) fn run(
     }
     match answer.parse::<usize>() {
         Ok(n) => match n.checked_sub(1).and_then(|i| entries.get(i)) {
-            Some(entry) => activate(c, entry, active, err),
+            Some(entry) => activate(broker, c, entry, active, err),
             None => Ok(writeln!(err, "unknown model choice")?),
         },
-        Err(_) => activate(c, &answer, active, err),
+        Err(_) => activate(broker, c, &answer, active, err),
     }
 }
 
 /// `/refresh-models`: a fresh listing of connected providers, bypassing the cache. Only the active
 /// model is probed; `--probe` sweeps every chat model.
 pub(super) fn refresh(
+    broker: &CredentialBroker,
     c: &Connect,
     arg: &str,
     (cancel, active): (&CancelFlag, Option<&ActiveModel>),
@@ -317,20 +365,24 @@ pub(super) fn refresh(
         "--probe" => true,
         _ => return Ok(writeln!(err, "usage: /refresh-models [--probe]")?),
     };
-    let targets = targets(c, err)?;
+    let targets = targets(broker, c, "refresh", err)?;
     // A subscription has nothing to fetch or probe: its list is the stored entitlement.
     let subscribed = list_subscriptions(c, out)?;
     if targets.is_empty() && !subscribed {
         return Ok(writeln!(err, "{NO_PROVIDERS}")?);
     }
-    for t in &targets {
+    for probe in &targets {
+        let t = &probe.target;
         let in_use = active.filter(|a| a.provider == t.provider);
         let cfg = if sweep {
             ProbeConfig::default()
         } else {
             ProbeConfig::on_demand(in_use.map(|a| a.model.as_str()))
         };
-        match scan::refresh_target(c.http, &c.paths.athena_home, t, &cfg, cancel) {
+        let outcome = under_lease(broker, probe, "refresh", |t| {
+            scan::refresh_target(c.http, &c.paths.athena_home, t, &cfg, cancel)
+        });
+        match outcome {
             Ok((good, bad, probe_timed_out)) => {
                 writeln!(out, "{}: {good} verified, {bad} not verified", t.provider)?;
                 if probe_timed_out {
@@ -347,6 +399,7 @@ pub(super) fn refresh(
 /// `/verify-model <provider/model>`: one live chat probe of a model on a connected provider. Its
 /// verdict is recorded in the cache; one line shows the fixed code (and latency when usable).
 pub(super) fn verify(
+    broker: &CredentialBroker,
     c: &Connect,
     arg: &str,
     cancel: &CancelFlag,
@@ -356,13 +409,16 @@ pub(super) fn verify(
     let Ok(parsed) = parse_model(arg) else {
         return Ok(writeln!(err, "{USAGE}")?);
     };
-    let Some(target) = targets(c, err)?
+    let Some(probe) = targets(broker, c, "verify", err)?
         .into_iter()
-        .find(|t| t.provider == parsed.provider)
+        .find(|p| p.target.provider == parsed.provider)
     else {
         return Ok(writeln!(err, "{USAGE}")?);
     };
-    match scan::verify_model(&c.paths.athena_home, &target, &parsed.model, cancel) {
+    let verdict = under_lease(broker, &probe, "verify", |target| {
+        scan::verify_model(&c.paths.athena_home, target, &parsed.model, cancel)
+    });
+    match verdict {
         Ok((verdict @ (Verdict::Verified | Verdict::Slow), ms)) => {
             writeln!(out, "{arg}: {} {ms}ms", scan::code(&verdict))?
         }
@@ -474,7 +530,8 @@ mod tests {
         };
         let mut active = current();
         let mut err = Vec::new();
-        activate(&c, raw, &mut active, &mut err).unwrap();
+        let broker = CredentialBroker::new();
+        activate(&broker, &c, raw, &mut active, &mut err).unwrap();
         let saved = paths.config_file.exists();
         (active, String::from_utf8(err).unwrap(), saved)
     }

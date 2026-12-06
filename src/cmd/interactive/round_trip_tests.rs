@@ -45,7 +45,9 @@ fn boot(dir: &std::path::Path, input: &str) -> Said {
     let active = initial_model(config.model, &config.providers).unwrap();
     let http = provider::Agents::new(5);
     let (mut out, mut err) = (Vec::new(), Vec::new());
+    let broker = CredentialBroker::new();
     let settings = Settings {
+        broker: &broker,
         root: dir,
         mode: WorkMode::Auto,
         max_turns: 4,
@@ -64,7 +66,7 @@ fn boot(dir: &std::path::Path, input: &str) -> Said {
         }),
     };
     // A fresh broker per boot, as `run()` builds one per process: chat goes through it.
-    let mut broker = CredentialBroker::new();
+    let broker = CredentialBroker::new();
     let (cancel, schemas) = (CancelFlag::new(), tools::schemas());
     run_loop(
         &mut Cursor::new(input.as_bytes().to_vec()),
@@ -72,14 +74,7 @@ fn boot(dir: &std::path::Path, input: &str) -> Said {
         &mut err,
         settings,
         |t, messages, on_delta| {
-            broker_chat(
-                &mut broker,
-                &http,
-                (&cancel, &schemas),
-                t,
-                messages,
-                on_delta,
-            )
+            broker_chat(&broker, &http, (&cancel, &schemas), t, messages, on_delta)
         },
         |_, _| Ok(String::new()),
     )

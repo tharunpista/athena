@@ -404,13 +404,14 @@ fn redaction_and_broker_audit_agree_on_one_fingerprint() {
     let store = MemoryKekStore::default();
     home.seal(KekSource::Keyring(&store));
     let key = home.key(KekSource::Keyring(&store));
-    let mut broker = CredentialBroker::new().with_fingerprint_key(key.clone());
-    broker.add_for(
-        &crate::auth::AuthProviderId::new("acme").unwrap(),
-        &SecretString::new(SECRET.into()),
-        None,
+    let broker = CredentialBroker::new().with_fingerprint_key(key.clone());
+    let secret = SecretString::new(SECRET.into());
+    let route = crate::auth::policy::Route::Credential(crate::auth::AuthType::ApiKey);
+    drop(
+        broker
+            .mint(route, Some(&secret), "acme", None, "chat")
+            .unwrap(),
     );
-    drop(broker.authorize_request("acme", "chat").unwrap());
     let audited = broker.audit()[0].cred_fingerprint.clone();
     assert_eq!(audited, key.fingerprint("display", SECRET));
     assert_eq!(

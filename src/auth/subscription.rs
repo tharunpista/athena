@@ -103,7 +103,9 @@ pub static ADAPTERS: [CliAdapter; 3] = [
         model_flag: Some("-m"),
         signin: Some("codex login"),
         models: &["gpt-*", "o3*", "o4*", "codex-*"],
-        known: &[],
+        // Names from the Codex CLI docs and their mirrors (`codex -m gpt-5.5`); confirm against
+        // the official models page before relying on the exact list.
+        known: &["gpt-5.5", "gpt-5.3-codex"],
     },
     CliAdapter {
         provider: "gemini",
@@ -113,7 +115,14 @@ pub static ADAPTERS: [CliAdapter; 3] = [
         model_flag: Some("-m"),
         signin: None,
         models: &["gemini-*"],
-        known: &[],
+        // Names from the Gemini CLI model docs and their mirrors (`gemini -m gemini-2.5-pro`);
+        // confirm against the official model selection page before relying on the exact list.
+        known: &[
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-3-pro-preview",
+        ],
     },
 ];
 

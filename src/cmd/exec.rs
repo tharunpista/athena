@@ -9,11 +9,11 @@ use super::auth_subscription::{self, Seams};
 use crate::agent;
 use crate::auth::policy::{self, Request, Resolved, Route};
 use crate::auth::{AuthProviderId, AuthType};
-use crate::broker::CredentialBroker;
+use crate::broker::{now_unix, CredentialBroker, LeaseKind};
 use crate::cancel::{self, CancelFlag};
 use crate::catalog::scan;
 use crate::cli::{Cli, ModelRef, TerminalCaps};
-use crate::config::{process_env, AppPaths, Config, Env, SecretString};
+use crate::config::{process_env, AppPaths, Config, Env};
 use crate::credentials;
 use crate::error::AppError;
 use crate::provider;
@@ -108,7 +108,6 @@ pub(super) struct Target {
     pub config: Config,
     pub model: ModelRef,
     pub base_url: String,
-    pub key: Option<SecretString>,
     pub paths: AppPaths,
     pub cwd: PathBuf,
 }
@@ -153,7 +152,6 @@ pub(super) fn resolve_target(cli: &Cli, max_turns: Option<u32>) -> Result<Target
         config,
         model,
         base_url,
-        key,
         paths,
         cwd,
     })
@@ -196,9 +194,10 @@ pub(super) fn run_prepared(
     Ok(())
 }
 
-/// One chat request for the run, authorized through the run's broker.
+/// One chat request for the run. The broker mints the lease after the policy decision and checks it
+/// is still live before anything is sent; a CLI route runs only with a delegation lease.
 fn model_request(
-    broker: &mut CredentialBroker,
+    broker: &CredentialBroker,
     http: &provider::Agents,
     target: &Target,
     (seams, tool_schemas): (&Seams, &Value),
@@ -207,11 +206,16 @@ fn model_request(
 ) -> Result<provider::ChatTurn, AppError> {
     let (model, cancel) = (&target.model, seams.cancel);
     let ids = (&*model.provider, &*model.model);
-    let resolved = credential_for(ids, (&target.paths, &process_env), http)?;
-    for line in resolved.fallback_notices() {
-        let _ = writeln!(std::io::stderr(), "{line}");
-    }
-    if resolved.route == Route::Credential(AuthType::CliSubscription) {
+    let lease = broker.acquire(&model.provider, &target.base_url, "chat", || {
+        let resolved = credential_for(ids, (&target.paths, &process_env), http)?;
+        for line in resolved.fallback_notices() {
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
+        Ok(resolved)
+    })?;
+    lease.ensure_live(now_unix())?;
+    if lease.kind() == LeaseKind::CliDelegation {
+        lease.delegate()?;
         let turn = auth_subscription::chat_turn(&target.paths, seams, ids, messages, on_delta)?;
         return turn.ok_or_else(|| {
             AppError::Config(format!(
@@ -220,15 +224,13 @@ fn model_request(
             ))
         });
     }
-    resolved.check_destination(&model.provider, &target.base_url)?;
-    broker.sync(&model.provider, resolved.key.as_ref());
-    let auth = broker.authorize_if_present(&model.provider, "chat")?;
+    let key = lease.http_key()?;
     let send = |relay: &mut dyn FnMut(&str) -> Result<(), AppError>| {
         provider::stream_chat_with(
             &http
                 .route(&model.provider, &target.base_url)?
                 .with_cancel(cancel),
-            auth.as_ref().map(|a| a.secret()),
+            key,
             &model.model,
             messages,
             Some(tool_schemas),
@@ -236,7 +238,7 @@ fn model_request(
         )
     };
     // The verdict is recorded under the credential this request actually sends, not the startup one.
-    let id = (&*model.provider, &*target.base_url, resolved.key.as_ref());
+    let id = (&*model.provider, &*target.base_url, key);
     scan::chat_recorded(&target.paths.athena_home, id, &model.model, on_delta, send)
 }
 
@@ -269,18 +271,16 @@ fn run_agent(
     }
     let http = provider::Agents::new(target.config.timeout_secs);
     // One broker for the whole run; every model request in the agent loop goes through it.
-    let mut broker = CredentialBroker::new();
-    broker.sync(&target.model.provider, target.key.as_ref());
+    let broker = CredentialBroker::new();
     let outcome = agent::run(
         prior,
         prompt,
-        target.config.max_turns,
-        json,
+        (target.config.max_turns, json),
         cancel,
         stdout,
         |messages, on_delta| {
             let seams = (seams, &tool_schemas);
-            model_request(&mut broker, &http, target, seams, messages, on_delta)
+            model_request(&broker, &http, target, seams, messages, on_delta)
         },
         |call| tools::execute(&mut ctx, call),
     )?;
