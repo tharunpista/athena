@@ -18,7 +18,10 @@ mod transport;
 use errors::NO_TOOLS_MESSAGE;
 pub use errors::{auth_rejected_message, ErrorKind, ProviderError};
 use ssrf::looks_like_html;
-pub use ssrf::{base_url_looks_like_web_page, is_dashboard_url};
+pub use ssrf::{
+    base_url_looks_like_web_page, is_dashboard_url, local_endpoint_flag, register_local_endpoint,
+    validate_local_endpoint_url,
+};
 pub use transport::Agents;
 pub use transport::Route;
 use transport::{attempt, is_timeout, send, web_page_error, Call, GuardedRead};
@@ -166,6 +169,19 @@ pub fn check_route_url(provider: &str, url: &str) -> Result<(), AppError> {
 pub fn builtin_base_url(provider: &str) -> Option<&'static str> {
     registry::find(provider)
         .filter(|def| !def.needs_account())
+        .map(|def| def.base_url)
+}
+
+/// True for a built-in provider that is not local: its credential is an API key or OAuth session,
+/// never a local endpoint.
+pub fn is_cloud_provider(provider: &str) -> bool {
+    registry::find(provider).is_some_and(|def| !def.is_local())
+}
+
+/// The registry URL of a local provider (ollama, lmstudio); None for every other id.
+pub fn local_default_url(provider: &str) -> Option<&'static str> {
+    registry::find(provider)
+        .filter(|def| def.is_local())
         .map(|def| def.base_url)
 }
 
@@ -321,6 +337,33 @@ fn fetch_models_page(
 }
 
 const MAX_PROBE_BODY: usize = 256 * 1024;
+
+/// One bounded `GET {base}/models`: a single attempt with the transport's size cap, deadline and
+/// cancel rules, returning the sorted model ids. A body without a `data` array is malformed.
+pub fn probe_models(
+    route: &Route,
+    api_key: Option<&SecretString>,
+) -> Result<Vec<String>, ProviderError> {
+    let url = endpoint(route.base_url, registry::paths(route.provider).1);
+    let response = attempt(route.agent, &Call::new(route, "GET", &url, api_key, None))?;
+    let reader = GuardedRead::new(
+        response.into_reader(),
+        &route.cancel,
+        BODY_WAIT,
+        MAX_MODELS_BODY,
+    );
+    let body = read_probe_body(reader)?;
+    let data = body["data"]
+        .as_array()
+        .ok_or_else(|| ProviderError::new(ErrorKind::MalformedResponse, ""))?;
+    let mut ids: Vec<String> = data
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(str::to_owned))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
 
 /// A parsed probe reply and the time to the response headers.
 pub struct ProbeReply {

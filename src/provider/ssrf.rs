@@ -65,11 +65,14 @@ pub fn is_blocked_ip_for(ip: IpAddr, allow_loopback: bool) -> bool {
 /// Refuses the whole answer when any address is blocked, so a mixed public/private DNS reply
 /// cannot be used to rebind. What remains is exactly what the socket may connect to.
 pub fn check_addrs(addrs: Vec<SocketAddr>, allow_loopback: bool) -> io::Result<Vec<SocketAddr>> {
-    if addrs.is_empty()
-        || addrs
-            .iter()
-            .any(|a| is_blocked_ip_for(a.ip(), allow_loopback))
-    {
+    check_with(addrs, |ip| is_blocked_ip_for(ip, allow_loopback))
+}
+
+fn check_with(
+    addrs: Vec<SocketAddr>,
+    blocked: impl Fn(IpAddr) -> bool,
+) -> io::Result<Vec<SocketAddr>> {
+    if addrs.is_empty() || addrs.iter().any(|a| blocked(a.ip())) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "destination address is not allowed",
@@ -78,11 +81,35 @@ pub fn check_addrs(addrs: Vec<SocketAddr>, allow_loopback: bool) -> io::Result<V
     Ok(addrs)
 }
 
+/// RFC 1918 IPv4 ranges: the only private addresses `--allow-lan` opens.
+fn is_private_lan(ip: IpAddr) -> bool {
+    let IpAddr::V4(v4) = ip else { return false };
+    let o = v4.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+}
+
+/// What a local endpoint may connect to: loopback always; with `allow_non_loopback`, also RFC 1918
+/// ranges and public addresses. Link-local, metadata and every other blocked range stay blocked.
+fn endpoint_blocked(ip: IpAddr, allow_non_loopback: bool) -> bool {
+    if is_blocked_ip_for(ip, true) {
+        return !(allow_non_loopback && is_private_lan(ip));
+    }
+    !allow_non_loopback && !ip.is_loopback()
+}
+
 /// Resolves, checks every address, and hands only checked addresses to ureq, so the check and
 /// the connection use the same answer. Loopback is allowed only for local providers.
 pub struct GuardedResolver<R> {
     inner: R,
-    allow_loopback: bool,
+    reach: Reach,
+}
+
+#[derive(Clone, Copy)]
+enum Reach {
+    /// Loopback allowed or not; every other blocked range stays blocked.
+    Provider { allow_loopback: bool },
+    /// A user-registered local endpoint: loopback only unless `allow_non_loopback`.
+    Endpoint { allow_non_loopback: bool },
 }
 
 pub struct SystemResolver;
@@ -97,14 +124,29 @@ impl<R: ureq::Resolver> GuardedResolver<R> {
     pub fn new(inner: R, allow_loopback: bool) -> Self {
         Self {
             inner,
-            allow_loopback,
+            reach: Reach::Provider { allow_loopback },
+        }
+    }
+
+    /// For a local endpoint: even a name such as `localhost` may only resolve to loopback unless
+    /// `allow_non_loopback`, which still never opens link-local or metadata addresses.
+    pub fn for_endpoint(inner: R, allow_non_loopback: bool) -> Self {
+        Self {
+            inner,
+            reach: Reach::Endpoint { allow_non_loopback },
         }
     }
 }
 
 impl<R: ureq::Resolver> ureq::Resolver for GuardedResolver<R> {
     fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
-        check_addrs(self.inner.resolve(netloc)?, self.allow_loopback)
+        let addrs = self.inner.resolve(netloc)?;
+        match self.reach {
+            Reach::Provider { allow_loopback } => check_addrs(addrs, allow_loopback),
+            Reach::Endpoint { allow_non_loopback } => {
+                check_with(addrs, |ip| endpoint_blocked(ip, allow_non_loopback))
+            }
+        }
     }
 }
 
@@ -225,6 +267,66 @@ pub fn validate_provider_url(url: &str, local: bool) -> Result<(), ProviderError
         return Err(invalid("destination address is not allowed"));
     }
     Ok(())
+}
+
+/// Offline check of a local endpoint URL. Plain http only to loopback, never to any other host;
+/// without `allow_non_loopback` the host must be loopback; with it, RFC 1918 and named hosts pass
+/// over https. Link-local, metadata and the other blocked ranges are refused whatever the flag.
+/// Names are checked again at connect time by `GuardedResolver::for_endpoint`.
+pub fn validate_local_endpoint_url(
+    url: &str,
+    allow_non_loopback: bool,
+) -> Result<(), &'static str> {
+    let Some((scheme, host, _)) = split_origin(url) else {
+        return Err("not an absolute URL without credentials");
+    };
+    if scheme != "http" && scheme != "https" {
+        return Err("only http and https are allowed");
+    }
+    if is_dashboard_url(url) {
+        return Err("this is a web page, not an API root");
+    }
+    let ip = host.parse::<IpAddr>().ok();
+    if ip.is_none() && host.contains(':') {
+        return Err("destination address is not allowed");
+    }
+    let loopback = host == "localhost" || ip.is_some_and(|i| i.is_loopback());
+    if scheme == "http" && !loopback {
+        return Err("plain http is only allowed to a loopback address");
+    }
+    if !loopback && !allow_non_loopback {
+        return Err("a non-loopback endpoint needs --allow-lan");
+    }
+    if ip.is_some_and(|i| endpoint_blocked(i, allow_non_loopback)) {
+        return Err("destination address is not allowed");
+    }
+    Ok(())
+}
+
+/// Origins (`host:port`) of the local endpoints the user connected, with their `allow_non_loopback`
+/// flag. Filled when a stored endpoint is loaded; `Agents::route` then sends only requests to such
+/// an origin through the endpoint policy. Process-wide so every route site honours it unchanged.
+static LOCAL_ENDPOINTS: std::sync::Mutex<std::collections::BTreeMap<String, bool>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn origin_key(url: &str) -> Option<String> {
+    let (scheme, host, port) = split_origin(url)?;
+    let port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    Some(format!("{host}:{port}"))
+}
+
+pub fn register_local_endpoint(url: &str, allow_non_loopback: bool) {
+    if let Some(key) = origin_key(url) {
+        let mut map = LOCAL_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(key, allow_non_loopback);
+    }
+}
+
+/// `Some(allow_non_loopback)` when `url` points at a connected local endpoint.
+pub fn local_endpoint_flag(url: &str) -> Option<bool> {
+    let key = origin_key(url)?;
+    let map = LOCAL_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&key).copied()
 }
 
 #[cfg(test)]
@@ -439,5 +541,78 @@ mod tests {
     fn invalid_url_error_never_echoes_the_url() {
         let err = validate_provider_url("https://u:sk-test-0001@x.example/v1", false).unwrap_err();
         assert!(!format!("{err} {err:?}").contains("sk-test-0001"));
+    }
+
+    #[test]
+    fn local_endpoint_url_policy_table() {
+        let always_ok = [
+            "http://127.0.0.1:8000/v1",
+            "http://[::1]:8000/v1",
+            "http://localhost:11434/v1",
+        ];
+        let lan_only = [
+            "https://10.0.0.5:8000/v1",
+            "https://172.16.0.1/v1",
+            "https://172.31.255.255/v1",
+            "https://192.168.1.20:8000/v1",
+        ];
+        let never = [
+            "http://169.254.169.254/v1",
+            "https://169.254.169.254/v1",
+            "http://169.254.0.1/v1",
+            "http://[fe80::1]:8000/v1",
+            "https://[fe80::1]:8000/v1",
+            "http://example.com/v1",
+            "http://192.168.1.20:8000/v1",
+            "http://10.0.0.5/v1",
+            "ftp://127.0.0.1/v1",
+            "http://user:pw@127.0.0.1/v1",
+            "https://0.0.0.0/v1",
+            "https://[fe80::1%25eth0]/v1",
+        ];
+        for url in always_ok {
+            assert!(validate_local_endpoint_url(url, false).is_ok(), "{url}");
+            assert!(validate_local_endpoint_url(url, true).is_ok(), "{url}");
+        }
+        for url in lan_only {
+            assert!(validate_local_endpoint_url(url, false).is_err(), "{url}");
+            assert!(validate_local_endpoint_url(url, true).is_ok(), "{url}");
+        }
+        for url in never {
+            assert!(validate_local_endpoint_url(url, false).is_err(), "{url}");
+            assert!(validate_local_endpoint_url(url, true).is_err(), "{url}");
+        }
+        // A named host needs the flag (it is not loopback) and then https.
+        assert!(validate_local_endpoint_url("https://gpu.lan/v1", false).is_err());
+        assert!(validate_local_endpoint_url("https://gpu.lan/v1", true).is_ok());
+    }
+
+    #[test]
+    fn endpoint_resolver_refuses_a_loopback_name_that_resolves_off_loopback() {
+        use ureq::Resolver;
+        let lan = || Fixed(vec![sock("192.168.1.5")]);
+        let public = || Fixed(vec![sock("8.8.8.8")]);
+        let loopback = || Fixed(vec![sock("127.0.0.1"), sock("::1")]);
+        let metadata = || Fixed(vec![sock("169.254.169.254")]);
+        assert!(GuardedResolver::for_endpoint(lan(), false)
+            .resolve("localhost:80")
+            .is_err());
+        assert!(GuardedResolver::for_endpoint(public(), false)
+            .resolve("localhost:80")
+            .is_err());
+        assert!(GuardedResolver::for_endpoint(loopback(), false)
+            .resolve("localhost:80")
+            .is_ok());
+        assert!(GuardedResolver::for_endpoint(lan(), true)
+            .resolve("localhost:80")
+            .is_ok());
+        // The flag never opens link-local or metadata addresses.
+        assert!(GuardedResolver::for_endpoint(metadata(), true)
+            .resolve("localhost:80")
+            .is_err());
+        let mixed = Fixed(vec![sock("192.168.1.5"), sock("169.254.169.254")]);
+        assert!(GuardedResolver::for_endpoint(mixed, true)
+            .resolve("localhost:80")
+            .is_err());
     }
 }

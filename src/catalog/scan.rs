@@ -264,6 +264,25 @@ pub fn purge_subscription(
     purge_all(home, &[fp_key(home).opaque_id(CRED_LABEL, &ident)])
 }
 
+/// Drops every entry cached for a local endpoint (its provider and URL), made with its token or
+/// without one.
+pub fn purge_local(home: &Path, provider: &AuthProviderId, base_url: &str) -> std::io::Result<()> {
+    if !cache_path(home).exists() {
+        return Ok(());
+    }
+    let key = CacheKey::with_fingerprint(
+        &fp_key(home),
+        provider.as_str(),
+        base_url,
+        None,
+        API_VERSION,
+    );
+    locked(home, |path| match Cache::load_strict(path)? {
+        Some(cache) => cache.purge_endpoint(&key).save(path),
+        None => Ok(()),
+    })
+}
+
 fn purge_all(home: &Path, credentials: &[String]) -> std::io::Result<()> {
     if !cache_path(home).exists() {
         return Ok(());

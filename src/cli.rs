@@ -145,6 +145,42 @@ pub enum AuthCommand {
         #[command(subcommand)]
         action: SubscriptionCommand,
     },
+    /// Local model servers (Ollama, LM Studio, vLLM, llama.cpp), with or without a token.
+    Local {
+        #[command(subcommand)]
+        action: LocalCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LocalCommand {
+    /// Probe the endpoint's model list and, only if that works, store the endpoint and select it.
+    Connect {
+        /// ollama, lmstudio, vllm, llamacpp or a custom id; never a cloud provider.
+        provider: String,
+        #[arg(long, default_value = "default")]
+        account: String,
+        /// Base URL such as http://127.0.0.1:8000/v1 (required for vllm, llamacpp and custom ids).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Read the bearer token from this environment variable.
+        #[arg(long, value_name = "VAR", conflicts_with = "token_stdin")]
+        token_from_env: Option<String>,
+        /// Read the bearer token from one line of piped stdin.
+        #[arg(long)]
+        token_stdin: bool,
+        /// Allow a private LAN address (10/8, 172.16/12, 192.168/16) over https.
+        #[arg(long)]
+        allow_lan: bool,
+    },
+    /// List local endpoints with auth mode and URL (never a token).
+    Status,
+    /// Delete the endpoint and its token, and purge its cached models.
+    Remove {
+        provider: String,
+        #[arg(long, default_value = "default")]
+        account: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

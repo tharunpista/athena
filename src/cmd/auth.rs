@@ -68,6 +68,9 @@ fn dispatch(
         }
         AuthCommand::Oauth { action } => super::auth_oauth::run(action, paths, out)?,
         AuthCommand::Subscription { action } => super::auth_subscription::run(action, paths, out)?,
+        AuthCommand::Local { action } => {
+            super::auth_local::run(action, paths, caps, (env, stdin), out)?
+        }
         account_action => run_account(account_action, paths, caps, (env, stdin), out)?,
     }
     Ok(())
@@ -197,7 +200,8 @@ fn run_key_account(
         | AuthCommand::Expire { .. }
         | AuthCommand::Remove { .. }
         | AuthCommand::Oauth { .. }
-        | AuthCommand::Subscription { .. } => return Ok(()),
+        | AuthCommand::Subscription { .. }
+        | AuthCommand::Local { .. } => return Ok(()),
     };
     let (p, a) = ids(provider, account)?;
     let key = read_key(from_env.as_deref(), env, caps.stdin_tty, stdin)?;
@@ -271,7 +275,8 @@ fn run_manage_account(
         | AuthCommand::Register { .. }
         | AuthCommand::Rotate { .. }
         | AuthCommand::Oauth { .. }
-        | AuthCommand::Subscription { .. } => {}
+        | AuthCommand::Subscription { .. }
+        | AuthCommand::Local { .. } => {}
     }
     Ok(())
 }

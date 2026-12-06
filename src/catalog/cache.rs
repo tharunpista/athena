@@ -160,6 +160,17 @@ impl Cache {
         }
     }
 
+    /// Drops every entry made for `key`'s provider and endpoint, whatever credential it used.
+    pub fn purge_endpoint(self, key: &CacheKey) -> Self {
+        let entries = self.entries.into_iter();
+        Self {
+            schema: SCHEMA_VERSION,
+            entries: entries
+                .filter(|e| !(e.key.provider == key.provider && e.key.endpoint == key.endpoint))
+                .collect(),
+        }
+    }
+
     /// A new cache with `models` stored under `key`, replacing any earlier entry.
     pub fn put(self, key: CacheKey, models: Vec<ModelEntry>, now: u64) -> Self {
         let ttl = ttl_secs(&key.provider);

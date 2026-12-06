@@ -2,6 +2,7 @@
 //! errors. Pure data and rules: no I/O, and no type here ever holds a secret. The one exception is
 //! `oauth`, the OAuth engine, whose secrets are `Zeroizing` and never printed or serialised.
 
+pub mod local;
 pub mod oauth;
 pub mod subscription;
 mod types;
@@ -35,5 +36,7 @@ impl From<AuthError> for crate::error::AppError {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod tests_local;
 #[cfg(test)]
 pub(crate) mod tests_subscription;

@@ -38,7 +38,7 @@ fn activate(
     };
     match resolve_key(c, &parsed.provider) {
         Ok(Some(_)) => {}
-        Ok(None) if base_url.starts_with("https://") => {
+        Ok(None) if needs_key(&base_url) => {
             let name = &parsed.provider;
             return Ok(writeln!(
                 err,
@@ -55,6 +55,11 @@ fn activate(
         base_url,
     });
     Ok(())
+}
+
+/// https needs a credential, except at a connected local endpoint (whose auth mode may be none).
+fn needs_key(base_url: &str) -> bool {
+    base_url.starts_with("https://") && provider::local_endpoint_flag(base_url).is_none()
 }
 
 /// Env, stored or in-session credential, or a configured provider entry. `ATHENA_API_KEY` is not
@@ -114,7 +119,7 @@ fn targets(c: &Connect, err: &mut dyn Write) -> Result<Vec<Target>, AppError> {
                 }
             },
         };
-        if key.is_none() && base_url.starts_with("https://") {
+        if key.is_none() && needs_key(&base_url) {
             writeln!(err, "{name}: NoCredential")?;
             continue;
         }

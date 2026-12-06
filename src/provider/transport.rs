@@ -26,6 +26,10 @@ const DEFAULT_POLICY: RetryPolicy = DEFAULT_RETRY;
 pub struct Agents {
     remote: ureq::Agent,
     local: ureq::Agent,
+    /// Connected local endpoints: loopback only.
+    endpoint: ureq::Agent,
+    /// Connected local endpoints that were allowed off loopback (`--allow-lan`).
+    endpoint_lan: ureq::Agent,
 }
 
 impl Agents {
@@ -37,17 +41,53 @@ impl Agents {
         Self {
             remote: build_guarded_agent_for(timeout, false),
             local: build_guarded_agent_for(timeout, true),
+            endpoint: build_agent(
+                timeout,
+                ssrf::GuardedResolver::for_endpoint(ssrf::SystemResolver, false),
+            ),
+            endpoint_lan: build_agent(
+                timeout,
+                ssrf::GuardedResolver::for_endpoint(ssrf::SystemResolver, true),
+            ),
         }
     }
 
-    /// Loopback is allowed for local (ollama, lmstudio) and custom providers only. Fails when the
-    /// URL is not allowed, before any request exists.
+    /// Loopback is allowed for local (ollama, lmstudio) and custom providers only. A connected
+    /// local endpoint goes through its own policy instead. Fails when the URL is not allowed,
+    /// before any request exists.
     pub fn route<'a>(
         &'a self,
         provider: &'a str,
         base_url: &'a str,
     ) -> Result<Route<'a>, AppError> {
-        Route::new(self.for_provider(provider), provider, base_url)
+        match ssrf::local_endpoint_flag(base_url) {
+            Some(allow_non_loopback) => self.local_route(provider, base_url, allow_non_loopback),
+            None => Route::new(self.for_provider(provider), provider, base_url),
+        }
+    }
+
+    /// A route to a local endpoint: the endpoint URL policy and an agent whose resolver enforces
+    /// it at connect time. A cloud provider id never gets one.
+    pub fn local_route<'a>(
+        &'a self,
+        provider: &'a str,
+        base_url: &'a str,
+        allow_non_loopback: bool,
+    ) -> Result<Route<'a>, AppError> {
+        if registry::find(provider).is_some_and(|d| !d.is_local()) {
+            return Err(AppError::Config(format!(
+                "`{provider}` is a cloud provider and cannot use a local endpoint"
+            )));
+        }
+        ssrf::validate_local_endpoint_url(base_url, allow_non_loopback).map_err(|why| {
+            AppError::Config(format!("endpoint for `{provider}` is not allowed: {why}"))
+        })?;
+        let agent = if allow_non_loopback {
+            &self.endpoint_lan
+        } else {
+            &self.endpoint
+        };
+        Ok(Route::build(agent, provider, base_url))
     }
 
     pub fn for_provider(&self, id: &str) -> &ureq::Agent {
@@ -69,11 +109,15 @@ pub fn build_guarded_agent(timeout_secs: u64, allow_loopback: bool) -> ureq::Age
 }
 
 fn build_guarded_agent_for(timeout: Duration, allow_loopback: bool) -> ureq::Agent {
+    build_agent(
+        timeout,
+        ssrf::GuardedResolver::new(ssrf::SystemResolver, allow_loopback),
+    )
+}
+
+fn build_agent(timeout: Duration, resolver: impl ureq::Resolver + 'static) -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .resolver(ssrf::GuardedResolver::new(
-            ssrf::SystemResolver,
-            allow_loopback,
-        ))
+        .resolver(resolver)
         .timeout_connect(timeout)
         .timeout_read(timeout)
         .timeout_write(timeout)

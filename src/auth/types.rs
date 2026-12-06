@@ -111,6 +111,9 @@ pub enum AuthType {
     /// A subscription reached only through the vendor's own CLI; no secret is ever held.
     #[serde(rename = "cli_subscription")]
     CliSubscription,
+    /// A local model server (Ollama, vLLM, ...) that may take a bearer token or none at all.
+    #[serde(rename = "local_endpoint")]
+    LocalEndpoint,
 }
 
 impl AuthType {
@@ -119,6 +122,7 @@ impl AuthType {
             Self::ApiKey => "api_key",
             Self::OAuth2 => "oauth2",
             Self::CliSubscription => "cli_subscription",
+            Self::LocalEndpoint => "local_endpoint",
         }
     }
 }

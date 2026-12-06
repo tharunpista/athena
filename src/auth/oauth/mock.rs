@@ -10,6 +10,8 @@ use std::time::Duration;
 pub struct Req {
     pub path: String,
     pub body: String,
+    /// The `Authorization` header as sent, if any.
+    pub authorization: Option<String>,
 }
 
 pub struct Reply {
@@ -95,9 +97,15 @@ fn serve(mut conn: std::net::TcpStream, hits: &Mutex<Vec<Req>>, handler: &dyn Fn
         return;
     }
     let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+    let authorization = head.lines().find_map(|l| {
+        let (name, value) = l.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization")
+            .then(|| value.trim().to_owned())
+    });
     let req = Req {
         path,
         body: String::from_utf8_lossy(&body).into_owned(),
+        authorization,
     };
     hits.lock().unwrap().push(req.clone());
     let reply = handler(&req);

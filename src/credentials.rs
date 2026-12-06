@@ -19,6 +19,7 @@ use crate::provider::Agents;
 use crate::vault::{self, Envelope, KekSource, Lock, Plaintext, VaultError};
 
 mod accounts;
+pub mod local;
 pub mod oauth;
 pub mod subscription;
 pub use accounts::{
@@ -106,7 +107,9 @@ pub fn lookup_for(
 /// `found` when a key was found. Otherwise the provider's OAuth session, as a bearer token that is
 /// refreshed first when due. Precedence is therefore env, then the stored API key, then the
 /// session. A revoked or refused session is an error: it never reads as "no credential". A
-/// selected subscription is `UnsupportedOperation`: it never yields a secret.
+/// selected subscription is `UnsupportedOperation`: it never yields a secret. A selected local
+/// endpoint comes first and is final: its token for a bearer endpoint, nothing (so no header) for
+/// one without authentication, whatever else is set.
 /// (Refresh cannot be cancelled with Ctrl+C here; the agents' HTTP timeout bounds it.)
 pub fn or_session(
     found: Option<(AuthSource, SecretString)>,
@@ -114,6 +117,12 @@ pub fn or_session(
     paths: &AppPaths,
     agents: &Agents,
 ) -> Result<Option<(AuthSource, SecretString)>, AppError> {
+    if let Some(endpoint) = local::selected(paths, provider)? {
+        let token = endpoint
+            .token()
+            .map(|t| SecretString::new(String::clone(t)));
+        return Ok(token.map(|t| (AuthSource::Stored, t)));
+    }
     if found.is_some() {
         return Ok(found);
     }

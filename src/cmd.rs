@@ -1,6 +1,7 @@
 //! Command dispatch.
 
 mod auth;
+mod auth_local;
 mod auth_oauth;
 mod auth_subscription;
 mod doctor;
@@ -9,6 +10,8 @@ mod interactive;
 mod models;
 mod scan_staged;
 mod sessions;
+#[cfg(test)]
+mod tests_auth_local;
 #[cfg(test)]
 mod tests_auth_subscription;
 #[cfg(test)]

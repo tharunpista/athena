@@ -519,7 +519,8 @@ fn install_cancel() -> CancelFlag {
 /// The real-terminal entry point the dispatcher calls.
 pub fn run(cli: &Cli) -> Result<(), AppError> {
     let cwd = std::env::current_dir()?;
-    let (config, paths) = load_startup(cli, &process_env, &cwd)?;
+    let (mut config, paths) = load_startup(cli, &process_env, &cwd)?;
+    credentials::local::merge_into(&paths, &mut config.providers)?;
     let active = initial_model(config.model, &config.providers)?;
     let (id, prior, is_new) = open_session(cli.resume.as_deref(), &paths.sessions_dir)?;
     let root = cwd.canonicalize()?;

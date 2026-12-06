@@ -52,7 +52,9 @@ pub(super) fn check_credential(
     base_url: &str,
     has_key: bool,
 ) -> Result<(), AppError> {
-    let requires_key = base_url.starts_with("https://");
+    // A connected local endpoint decides its own auth: none is a valid mode, even over https.
+    let requires_key =
+        base_url.starts_with("https://") && provider::local_endpoint_flag(base_url).is_none();
     if !has_key && requires_key {
         return Err(credentials::missing_credential(provider));
     }
@@ -124,12 +126,13 @@ fn current_key(
 
 pub(super) fn resolve_target(cli: &Cli, max_turns: Option<u32>) -> Result<Target, AppError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(cli, max_turns, &cwd)?;
+    let mut config = Config::load(cli, max_turns, &cwd)?;
+    let paths = AppPaths::from_lookup(&process_env, &cwd)?;
+    credentials::local::merge_into(&paths, &mut config.providers)?;
     let model = config.model.clone().ok_or_else(|| {
         AppError::Config("no model: pass --model provider/model or set ATHENA_MODEL".into())
     })?;
     let base_url = provider::resolve_base_url(&model.provider, &config.providers)?;
-    let paths = AppPaths::from_lookup(&process_env, &cwd)?;
     let agents = provider::Agents::new(config.timeout_secs);
     // A selected subscription is reached through its CLI, so no key is looked up for it.
     let id = AuthProviderId::new(&model.provider)?;
@@ -292,5 +295,13 @@ mod tests {
     fn loopback_http_runs_without_a_key_and_https_with_a_key_passes() {
         assert!(check_credential("ollama", "http://127.0.0.1:11434/v1", false).is_ok());
         assert!(check_credential("acme", "https://api.acme.test/v1", true).is_ok());
+    }
+
+    #[test]
+    fn a_connected_https_local_endpoint_needs_no_key() {
+        let url = "https://10.9.8.7:8000/v1";
+        assert!(check_credential("vllm", url, false).is_err());
+        provider::register_local_endpoint(url, true);
+        assert!(check_credential("vllm", url, false).is_ok());
     }
 }

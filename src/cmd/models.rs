@@ -2,11 +2,12 @@
 
 use std::io::Write;
 
+use crate::auth::AuthProviderId;
 use crate::cancel::CancelFlag;
 use crate::catalog::scan;
 use crate::catalog::{ProbeConfig, Target};
 use crate::cli::Cli;
-use crate::config::{process_env, AppPaths, Config, Env};
+use crate::config::{process_env, AppPaths, Config, Env, SecretString};
 use crate::credentials;
 use crate::error::AppError;
 use crate::provider;
@@ -43,6 +44,17 @@ fn select_targets(
     Ok(targets)
 }
 
+/// A connected local endpoint's token (none for an endpoint without authentication), else the
+/// provider's env or stored key.
+fn request_key(name: &str, paths: &AppPaths) -> Result<Option<SecretString>, AppError> {
+    if let Some(endpoint) = credentials::local::selected(paths, &AuthProviderId::new(name)?)? {
+        return Ok(endpoint
+            .token()
+            .map(|t| SecretString::new(String::clone(t))));
+    }
+    Ok(credentials::lookup(name, &process_env, paths)?.map(|(_, key)| key))
+}
+
 fn list_one(
     agent: &provider::Agents,
     config: &Config,
@@ -50,7 +62,7 @@ fn list_one(
     name: &str,
 ) -> Result<Vec<String>, AppError> {
     let base_url = provider::resolve_base_url(name, &config.providers)?;
-    let key = credentials::lookup(name, &process_env, paths)?.map(|(_, key)| key);
+    let key = request_key(name, paths)?;
     // No key means no request: https providers fail here, local http ones go unauthenticated.
     super::exec::check_credential(name, &base_url, key.is_some())?;
     provider::list_models_with(&agent.route(name, &base_url)?, key.as_ref())
@@ -64,7 +76,7 @@ fn refresh_one(
     name: &str,
 ) -> Result<String, AppError> {
     let base_url = provider::resolve_base_url(name, &config.providers)?;
-    let key = credentials::lookup(name, &process_env, paths)?.map(|(_, key)| key);
+    let key = request_key(name, paths)?;
     super::exec::check_credential(name, &base_url, key.is_some())?;
     let target = Target {
         provider: name.to_owned(),
@@ -110,8 +122,9 @@ fn query_one(
 
 pub fn run(cli: &Cli, requested: Option<&str>, refresh: bool) -> Result<(), AppError> {
     let cwd = std::env::current_dir()?;
-    let config = Config::load(cli, None, &cwd)?;
+    let mut config = Config::load(cli, None, &cwd)?;
     let paths = AppPaths::from_lookup(&process_env, &cwd)?;
+    credentials::local::merge_into(&paths, &mut config.providers)?;
     let targets = select_targets(requested, &config, &process_env, &paths)?;
     credentials::note_generic_key_ignored(&process_env, &mut std::io::stderr());
     let several = targets.len() > 1;
@@ -253,5 +266,23 @@ base_url = \"{}\"
         let err = refresh_with(&REJECTED, "refresh-401").unwrap_err();
         assert!(err.contains("AuthRejected"), "{err}");
         assert!(!err.contains("BODYTEXT"), "{err}");
+    }
+
+    #[test]
+    fn a_local_endpoints_token_is_the_request_key_and_none_means_no_key() {
+        use crate::auth::local::LocalAuthMode;
+        use crate::auth::tests_local::{endpoint, paths, record, TOKEN};
+        use crate::auth::tests_subscription::Tmp;
+        use crate::credentials::local;
+        let home = Tmp::new("models");
+        let paths = paths(&home.0);
+        let url = "http://127.0.0.1:9/v1";
+        let bearer = endpoint("vllm", record(url, LocalAuthMode::BearerToken, false), true);
+        local::save(&paths, &bearer).unwrap();
+        let key = request_key("vllm", &paths).unwrap().unwrap();
+        assert_eq!(key.expose(), TOKEN);
+        let open = endpoint("vllm", record(url, LocalAuthMode::None, false), false);
+        local::save(&paths, &open).unwrap();
+        assert!(request_key("vllm", &paths).unwrap().is_none());
     }
 }
