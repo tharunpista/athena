@@ -67,6 +67,7 @@ fn boot(dir: &Path, input: &str, client_id: Option<&'static str>) -> (String, St
             http: &http,
             env: &env,
             session_keys: BTreeMap::new(),
+            subscription: None,
         }),
     };
     let mut broker = CredentialBroker::new();

@@ -5,7 +5,7 @@ use std::io::{BufRead, Write};
 
 use super::connect::{ask, env_source, resolve_key};
 use super::{ActiveModel, Connect};
-use crate::auth::AuthProviderId;
+use crate::auth::{AuthProviderId, AuthStatus};
 use crate::cancel::CancelFlag;
 use crate::catalog::cache::{cache_path, Cache, Lookup};
 use crate::catalog::scan::{self, entry_code, tags};
@@ -36,7 +36,11 @@ fn activate(
         Ok(url) => url,
         Err(e) => return Ok(writeln!(err, "athena: {e}")?),
     };
+    // A subscription runs through the vendor CLI: there is no key to find or to demand.
+    let id = AuthProviderId::new(&parsed.provider)?;
+    let subscribed = credentials::subscription::selected(c.paths, &id)?.is_some();
     match resolve_key(c, &parsed.provider) {
+        _ if subscribed => {}
         Ok(Some(_)) => {}
         Ok(None) if needs_key(&base_url) => {
             let name = &parsed.provider;
@@ -217,6 +221,30 @@ fn list_verified(
     Ok(entries)
 }
 
+/// Each active subscription with the models its CLI is expected to serve. Nothing is claimed to
+/// work: only a finished CLI turn shows that. Returns whether any was listed.
+fn list_subscriptions(c: &Connect, out: &mut dyn Write) -> Result<bool, AppError> {
+    let now = credentials::unix_now()?;
+    let mut any = false;
+    let mut providers: Vec<AuthProviderId> = credentials::subscription::list_entitlements(c.paths)?
+        .into_iter()
+        .map(|(provider, _, _)| provider)
+        .collect();
+    providers.dedup();
+    for provider in providers {
+        let chosen = credentials::subscription::selected(c.paths, &provider)?;
+        let Some((_, ent)) = chosen.filter(|(_, e)| e.status_at(now) == AuthStatus::Unverified)
+        else {
+            continue;
+        };
+        writeln!(out, "{provider} (subscription)")?;
+        writeln!(out, "  models: {}", ent.models.join(", "))?;
+        writeln!(out, "  subscription: use -m {provider}/<model>")?;
+        any = true;
+    }
+    Ok(any)
+}
+
 /// Models that are not verified, unavailable or retired, each with a fixed code.
 fn failed(c: &Connect, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), AppError> {
     let targets = targets(c, err)?;
@@ -245,10 +273,14 @@ pub(super) fn run(
         _ => return activate(c, arg, active, err),
     }
     let targets = targets(c, err)?;
-    if targets.is_empty() {
+    let subscribed = list_subscriptions(c, out)?;
+    if targets.is_empty() && !subscribed {
         return Ok(writeln!(err, "{NO_PROVIDERS}")?);
     }
     let entries = list_verified(c, &targets, out)?;
+    if entries.is_empty() && subscribed {
+        return Ok(());
+    }
     if entries.is_empty() {
         return Ok(writeln!(
             err,
@@ -434,6 +466,7 @@ mod tests {
             http: &http,
             env: &|_| None,
             session_keys: std::collections::BTreeMap::new(),
+            subscription: None,
         };
         let mut active = current();
         let mut err = Vec::new();

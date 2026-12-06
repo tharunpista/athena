@@ -237,3 +237,24 @@ fn interactive_timeout_reports_the_error_kills_the_child_and_saves_nothing() {
     assert!(session_text(&rig).is_none());
     assert_killed(&rig.bin);
 }
+
+#[test]
+fn a_connect_made_subscription_routes_exec_through_the_cli_with_no_api_key() {
+    let rig = Rig::new(&Behavior::Reply("from-the-cli", 0));
+    super::interactive::subscription_tests::drive(
+        &rig,
+        "/connect
+subscription
+1
+/exit
+",
+    );
+    let (result, out) = exec(&rig, &rig.seams(), "mock-1");
+    result.unwrap();
+    assert!(out.contains("from-the-cli"), "{out}");
+    assert!(rig
+        .bin
+        .read("calls.txt")
+        .unwrap()
+        .contains("turn --model mock-1"));
+}

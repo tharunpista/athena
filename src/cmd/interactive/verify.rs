@@ -274,10 +274,7 @@ fn probe_target(
     (cancel, in_use): (&CancelFlag, Option<&str>),
     err: &mut dyn Write,
 ) -> Result<Option<Vec<ModelEntry>>, AppError> {
-    let cfg = ProbeConfig {
-        budget: 1,
-        ..ProbeConfig::on_demand(in_use)
-    };
+    let cfg = ProbeConfig::on_demand(in_use);
     let entries = match scan::scan_provider(c.http, target, &cfg, cancel) {
         Ok(entries) => entries,
         Err(AppError::Cancelled) => return Err(AppError::Cancelled),
@@ -391,6 +388,7 @@ mod tests {
             http: &http,
             env: &|_| None,
             session_keys: BTreeMap::new(),
+            subscription: None,
         };
         let mut err = Vec::new();
         let secret = Some(SecretString::new(NEW.into()));

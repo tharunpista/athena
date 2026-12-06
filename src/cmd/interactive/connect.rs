@@ -7,15 +7,19 @@ use std::io::{BufRead, IsTerminal, Write};
 use zeroize::Zeroizing;
 
 use super::{verify, ActiveModel};
+use crate::auth::subscription::CliAdapter;
 use crate::auth::AuthProviderId;
 use crate::cancel::CancelFlag;
 use crate::cli::parse_session_id;
+use crate::cmd::auth_subscription::{self, Seams};
 use crate::config::{self, AppPaths, Env, ProviderEntry, SecretString};
 use crate::credentials;
 use crate::error::AppError;
 use crate::provider;
 
 const CUSTOM: &str = "custom";
+const SUBSCRIPTION: &str = "subscription";
+const OFFER: &str = "subscription (no API key needed)";
 
 /// Everything `/connect` needs; the in-memory state it updates lives here.
 pub(in crate::cmd) struct Connect<'a> {
@@ -25,6 +29,8 @@ pub(in crate::cmd) struct Connect<'a> {
     pub env: Env<'a>,
     /// Keys saved during this session, so a connection is live without re-reading the file.
     pub session_keys: BTreeMap<String, SecretString>,
+    /// Where `/connect` looks for the vendors' own CLIs; `None` offers no subscription.
+    pub subscription: Option<&'a Seams<'a>>,
 }
 
 pub(super) enum Acquired {
@@ -76,24 +82,31 @@ fn status(c: &Connect, stored: &credentials::Store, name: &str) -> String {
 fn menu(
     c: &Connect,
     stored: &credentials::Store,
-    names: &[String],
+    (names, offer_subscription): (&[String], bool),
     out: &mut dyn Write,
 ) -> Result<(), AppError> {
     for (i, name) in names.iter().enumerate() {
         writeln!(out, "[{}] {name} ({})", i + 1, status(c, stored, name))?;
     }
     writeln!(out, "[{}] {CUSTOM}", names.len() + 1)?;
+    if offer_subscription {
+        writeln!(out, "[{}] {OFFER}", names.len() + 2)?;
+    }
     Ok(())
 }
 
-fn select(names: &[String], answer: &str) -> Option<String> {
+fn select(names: &[String], answer: &str, offer_subscription: bool) -> Option<String> {
+    let extra = [(CUSTOM, 1), (SUBSCRIPTION, 2)];
+    let extra = &extra[..if offer_subscription { 2 } else { 1 }];
     if let Ok(n) = answer.parse::<usize>() {
-        return match n {
-            _ if n == names.len() + 1 => Some(CUSTOM.into()),
-            _ => names.get(n.checked_sub(1)?).cloned(),
+        let found = extra.iter().find(|(_, i)| n == names.len() + i);
+        return match found {
+            Some((word, _)) => Some((*word).into()),
+            None => names.get(n.checked_sub(1)?).cloned(),
         };
     }
-    (answer == CUSTOM || names.iter().any(|n| n == answer)).then(|| answer.to_owned())
+    let is_extra = extra.iter().any(|(word, _)| *word == answer);
+    (is_extra || names.iter().any(|n| n == answer)).then(|| answer.to_owned())
 }
 
 /// A provider chosen at the menu, and the config entry that must be written once it verifies.
@@ -359,28 +372,63 @@ fn acquire(
     }
 }
 
+/// What the menu led to.
+enum Pick<'a> {
+    Provider(Chosen),
+    /// A subscription, with the official CLIs found on this machine.
+    Subscription(Vec<&'a CliAdapter>),
+}
+
 /// Menu choice to provider (and pending config entry). `None` means back to the prompt.
-fn choose(
-    c: &Connect,
+fn choose<'a>(
+    c: &Connect<'a>,
     stored: &credentials::Store,
     (input, out, err): Io,
-) -> Result<Option<Chosen>, AppError> {
+) -> Result<Option<Pick<'a>>, AppError> {
     let names = provider::all_providers(&c.providers);
-    menu(c, stored, &names, out)?;
+    let clis = c
+        .subscription
+        .map(|s| auth_subscription::offered(c.paths, s))
+        .unwrap_or_default();
+    menu(c, stored, (&names, !clis.is_empty()), out)?;
     let answer = ask(input, err, "provider (number or name, blank to cancel): ")?;
     if answer.is_empty() {
         return Ok(None);
     }
-    match select(&names, &answer) {
-        Some(name) if name == CUSTOM => custom(input, err),
+    let provider = |chosen: Option<Chosen>| chosen.map(Pick::Provider);
+    match select(&names, &answer, !clis.is_empty()) {
+        Some(name) if name == SUBSCRIPTION => Ok(Some(Pick::Subscription(clis))),
+        Some(name) if name == CUSTOM => Ok(provider(custom(input, err)?)),
         Some(name) if provider::needs_account(&name) && !c.providers.contains_key(&name) => {
-            Ok(account_entry(input, err, &name)?.map(|entry| (name, Some(entry))))
+            let entry = account_entry(input, err, &name)?;
+            Ok(provider(entry.map(|entry| (name, Some(entry)))))
         }
-        Some(name) => Ok(Some((name, None))),
+        Some(name) => Ok(provider(Some((name, None)))),
         None => {
             writeln!(err, "unknown provider choice")?;
             Ok(None)
         }
+    }
+}
+
+/// The subscription branch: pick one of the installed official CLIs and record it if it is
+/// signed in. Nothing is asked for and no secret is read.
+fn subscription(c: &Connect, clis: &[&CliAdapter], (input, out, err): Io) -> Result<(), AppError> {
+    let Some(seams) = c.subscription else {
+        return Ok(());
+    };
+    for (i, adapter) in clis.iter().enumerate() {
+        writeln!(out, "[{}] {} ({})", i + 1, adapter.binary, adapter.provider)?;
+    }
+    let answer = ask(input, err, "CLI (number or name, blank to cancel): ")?;
+    let found = answer.parse::<usize>().map_or_else(
+        |_| clis.iter().find(|a| a.binary == answer),
+        |n| n.checked_sub(1).and_then(|i| clis.get(i)),
+    );
+    match found {
+        Some(adapter) => auth_subscription::connect_cli(c.paths, seams, adapter, (out, err)),
+        None if answer.is_empty() => Ok(()),
+        None => Ok(writeln!(err, "unknown CLI choice")?),
     }
 }
 
@@ -395,8 +443,13 @@ pub(in crate::cmd) fn run(
         Ok(stored) => stored,
         Err(e) => return Ok(writeln!(err, "athena: {e}").map(|()| None)?),
     };
-    let Some((id, pending)) = choose(c, &stored, (&mut *input, &mut *out, &mut *err))? else {
-        return Ok(None);
+    let (id, pending) = match choose(c, &stored, (&mut *input, &mut *out, &mut *err))? {
+        None => return Ok(None),
+        Some(Pick::Subscription(clis)) => {
+            subscription(c, &clis, (input, out, err))?;
+            return Ok(None);
+        }
+        Some(Pick::Provider(chosen)) => chosen,
     };
     match existing(c, &id, &stored, (&mut *input, &mut *out, &mut *err))? {
         Next::Stop => return Ok(None),

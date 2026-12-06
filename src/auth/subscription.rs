@@ -61,6 +61,8 @@ pub struct CliAdapter {
     /// Reads the prompt on stdin and prints the reply on stdout.
     pub turn_args: &'static [&'static str],
     pub model_flag: Option<&'static str>,
+    /// The command the user runs to sign in; shown, never run. `None`: the CLI is not offered.
+    pub signin: Option<&'static str>,
     /// Models a fresh connection is entitled to: exact names, or a prefix ending in `*`.
     pub models: &'static [&'static str],
 }
@@ -72,6 +74,7 @@ pub static ADAPTERS: [CliAdapter; 3] = [
         status_args: &["auth", "status"],
         turn_args: &["-p"],
         model_flag: Some("--model"),
+        signin: Some("claude auth login --claudeai"),
         models: &["claude-*"],
     },
     CliAdapter {
@@ -86,6 +89,7 @@ pub static ADAPTERS: [CliAdapter; 3] = [
             "-",
         ],
         model_flag: Some("-m"),
+        signin: Some("codex login"),
         models: &["gpt-*", "o3*", "o4*", "codex-*"],
     },
     CliAdapter {
@@ -94,6 +98,7 @@ pub static ADAPTERS: [CliAdapter; 3] = [
         status_args: &["--version"],
         turn_args: &["-p", "Answer the request on stdin."],
         model_flag: Some("-m"),
+        signin: None,
         models: &["gemini-*"],
     },
 ];

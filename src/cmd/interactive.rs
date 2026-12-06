@@ -33,6 +33,8 @@ mod oauth_runtime_tests;
 mod reader;
 #[cfg(test)]
 mod round_trip_tests;
+#[cfg(test)]
+pub(in crate::cmd) mod subscription_tests;
 mod verify;
 pub(super) use connect::Connect;
 
@@ -533,12 +535,15 @@ pub fn run(cli: &Cli) -> Result<(), AppError> {
     let mut broker = CredentialBroker::new();
     let (mut stdout, mut stderr) = (std::io::stdout().lock(), std::io::stderr());
     announce_start(is_new, &id, active.is_some(), &mut stderr)?;
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+    let subscription_seams = Seams::official((&root, &search_path), &cancel);
     let connect = Connect {
         providers: config.providers,
         paths: &paths,
         http: &http,
         env: &process_env,
         session_keys: Default::default(),
+        subscription: Some(&subscription_seams),
     };
     let mut input = stdin_reader(&cancel);
     let settings = Settings {
@@ -552,8 +557,6 @@ pub fn run(cli: &Cli) -> Result<(), AppError> {
         model: active,
         connect: Some(connect),
     };
-    let search_path = std::env::var_os("PATH").unwrap_or_default();
-    let subscription_seams = Seams::official((&root, &search_path), &cancel);
     let chat = |target: &ChatTarget, messages: &Value, on_delta: &mut dyn FnMut(&str) -> _| {
         let seams = (&cancel, &tool_schemas);
         let active = target.active;

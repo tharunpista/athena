@@ -1,0 +1,174 @@
+//! `/connect` with a subscription through a mock official CLI (see `auth::tests_subscription`).
+//! No vendor CLI, network or account is involved.
+
+use std::io::Cursor;
+
+use super::*;
+use crate::auth::tests_subscription::{Behavior, Tmp, PLANT};
+use crate::auth::{AuthProviderId, AuthStatus};
+use crate::cmd::auth_subscription::Seams;
+use crate::cmd::tests_auth_subscription::Rig;
+use crate::config::ProviderEntry;
+use crate::credentials::subscription as stored;
+
+const OFFER: &str = "subscription (no API key needed)";
+const SIGN_IN: &str = "mockcli login";
+
+pub(in crate::cmd) struct Said {
+    pub out: String,
+    pub err: String,
+}
+
+/// Runs the REPL on `input` with `/connect` looking for CLIs through `seams`; a chat turn goes to
+/// the subscription route, as in the real loop. No API key exists anywhere.
+fn drive_with(rig: &Rig, seams: &Seams, input: &str) -> Said {
+    let paths = rig.paths();
+    let http = provider::Agents::new(5);
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "mockprov".to_owned(),
+        ProviderEntry {
+            base_url: "https://127.0.0.1:1/v1".into(),
+            device_url: None,
+            token_url: None,
+        },
+    );
+    let connect = Connect {
+        providers,
+        paths: &paths,
+        http: &http,
+        env: &|_| None,
+        session_keys: BTreeMap::new(),
+        subscription: Some(seams),
+    };
+    let settings = Settings {
+        root: &rig.work.0,
+        mode: WorkMode::Manual,
+        max_turns: 4,
+        dir: &paths.sessions_dir,
+        id: "s1",
+        prior: Vec::new(),
+        cancel: &rig.cancel,
+        model: None,
+        connect: Some(connect),
+    };
+    let chat = |target: &ChatTarget, messages: &_, on_delta: &mut dyn FnMut(&str) -> _| {
+        let active = target.active;
+        let model = (&*active.provider, &*active.model);
+        auth_subscription::chat_turn(&paths, seams, model, messages, on_delta)?
+            .ok_or_else(|| AppError::Runtime("no subscription".into()))
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    run_loop(
+        &mut Cursor::new(input.as_bytes().to_vec()),
+        &mut out,
+        &mut err,
+        settings,
+        chat,
+        |_, _| Err(AppError::Runtime("no tools expected".into())),
+    )
+    .unwrap();
+    Said {
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+    }
+}
+
+pub(in crate::cmd) fn drive(rig: &Rig, input: &str) -> Said {
+    drive_with(rig, &rig.seams(), input)
+}
+
+const CONNECT_CLI: &str = "/connect\nsubscription\n1\n";
+
+fn calls(rig: &Rig) -> String {
+    rig.bin.read("calls.txt").unwrap_or_default()
+}
+
+fn selected(rig: &Rig) -> bool {
+    let id = AuthProviderId::new("mockprov").unwrap();
+    stored::selected(&rig.paths(), &id).unwrap().is_some()
+}
+
+#[test]
+fn no_installed_cli_means_no_subscription_option() {
+    let rig = Rig::new(&Behavior::Reply("ok", 0));
+    let empty = Tmp::new("nocli");
+    let path = std::env::join_paths([&empty.0]).unwrap();
+    let seams = Seams {
+        search_path: &path,
+        ..rig.seams()
+    };
+    let said = drive_with(&rig, &seams, "/connect\nsubscription\n/exit\n");
+    assert!(!said.out.contains(OFFER), "{}", said.out);
+    assert!(said.err.contains("unknown provider choice"), "{}", said.err);
+    assert!(!selected(&rig));
+}
+
+#[test]
+fn an_installed_cli_is_offered_and_listed_by_name() {
+    let rig = Rig::new(&Behavior::Reply("ok", 0));
+    let said = drive(&rig, "/connect\nsubscription\n\n/exit\n");
+    assert!(said.out.contains(OFFER), "{}", said.out);
+    assert!(said.out.contains("mockcli"), "{}", said.out);
+}
+
+#[test]
+fn a_cli_that_is_not_signed_in_prints_the_sign_in_command_and_records_nothing() {
+    let rig = Rig::new(&Behavior::Reply(PLANT, 3));
+    let said = drive(&rig, &format!("{CONNECT_CLI}/exit\n"));
+    assert!(said.err.contains(SIGN_IN), "{}", said.err);
+    assert!(!selected(&rig));
+    assert!(stored::list_entitlements(&rig.paths()).unwrap().is_empty());
+    assert_eq!(calls(&rig).trim(), "status", "only the status check ran");
+    assert!(!said.out.contains(PLANT) && !said.err.contains(PLANT));
+}
+
+#[test]
+fn an_unsigned_in_cli_never_receives_a_turn() {
+    let rig = Rig::new(&Behavior::Reply("no", 3));
+    let input = format!("{CONNECT_CLI}/model mockprov/mock-1\nhello\n/exit\n");
+    drive(&rig, &input);
+    assert!(!calls(&rig).contains("turn"), "{}", calls(&rig));
+}
+
+#[test]
+fn a_signed_in_cli_is_recorded_selected_and_serves_a_turn_with_no_api_key() {
+    let rig = Rig::new(&Behavior::Reply(PLANT, 0));
+    let input = format!("{CONNECT_CLI}/model mockprov/mock-1\nhello\n/exit\n");
+    let said = drive(&rig, &input);
+    assert!(selected(&rig));
+    let record = stored::list_entitlements(&rig.paths()).unwrap();
+    assert_eq!(record[0].2.status, AuthStatus::Unverified);
+    assert!(
+        said.out.contains("use: athena -m mockprov/<model>"),
+        "{}",
+        said.out
+    );
+    assert!(!said.err.contains("no usable credential"), "{}", said.err);
+    assert!(!said.err.contains("athena:"), "{}", said.err);
+    assert!(
+        calls(&rig).contains("turn --model mock-1"),
+        "{}",
+        calls(&rig)
+    );
+    assert!(
+        said.out.contains("[REDACTED"),
+        "the reply is the CLI's: {}",
+        said.out
+    );
+    assert!(!said.out.contains(PLANT) && !said.err.contains(PLANT));
+}
+
+#[test]
+fn models_lists_a_subscription_with_its_hints_and_claims_no_model_works() {
+    let rig = Rig::new(&Behavior::Reply("ok", 0));
+    let said = drive(&rig, &format!("{CONNECT_CLI}/models\n/exit\n"));
+    assert!(said.out.contains("mockprov"), "{}", said.out);
+    assert!(said.out.contains("mock-*"), "{}", said.out);
+    assert!(
+        said.out.contains("subscription: use -m mockprov/<model>"),
+        "{}",
+        said.out
+    );
+    assert!(!said.out.contains("[verified"), "{}", said.out);
+}

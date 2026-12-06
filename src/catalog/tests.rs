@@ -287,7 +287,7 @@ fn status_codes_are_classified_without_echoing_bodies() {
         (410, Verdict::ModelRetired),
         (404, Verdict::ModelUnentitled),
         (401, Verdict::AuthRejected),
-        (403, Verdict::AuthRejected),
+        (403, Verdict::ModelUnentitled),
         (402, Verdict::BillingRequired),
         (400, Verdict::Malformed("HTTP 400".into())),
         (422, Verdict::Malformed("HTTP 422".into())),
@@ -319,13 +319,13 @@ fn a_400_or_422_is_unentitled_only_when_the_body_names_an_unsupported_model_or_p
 }
 
 #[test]
-fn a_403_is_unentitled_only_when_the_body_carries_an_entitlement_code() {
+fn a_403_refuses_only_the_probed_model_whatever_its_body() {
     for (api, want) in [
         ("model_not_available", Verdict::ModelUnentitled),
         ("model_not_entitled", Verdict::ModelUnentitled),
         ("no_model_access", Verdict::ModelUnentitled),
         ("model_not_found", Verdict::ModelUnentitled),
-        ("invalid_api_key", Verdict::AuthRejected),
+        ("invalid_api_key", Verdict::ModelUnentitled),
     ] {
         let body = format!(r#"{{"error":{{"code":"{api}","message":"{SECRET_BODY}"}}}}"#);
         let e = probe_one(&status_mock(403, &body), "m1");
@@ -333,7 +333,7 @@ fn a_403_is_unentitled_only_when_the_body_carries_an_entitlement_code() {
         assert!(!serde_json::to_string(&e).unwrap().contains(SECRET_BODY));
     }
     let plain = probe_one(&status_mock(403, SECRET_BODY), "m1");
-    assert_eq!(plain.verdict, Some(Verdict::AuthRejected));
+    assert_eq!(plain.verdict, Some(Verdict::ModelUnentitled));
     let unauthorized = probe_one(&status_mock(401, SECRET_BODY), "m1");
     assert_eq!(unauthorized.verdict, Some(Verdict::AuthRejected));
 }
@@ -445,14 +445,28 @@ fn a_bad_key_or_unpaid_account_stops_probing_after_the_first_replies() {
     ] {
         let mock = listing_mock(30, move || Reply::Respond(code, SECRET_BODY.into()));
         let agents = Agents::new(5);
-        let err = scan::scan_provider(&agents, &target(&mock.base), &fast(), &CancelFlag::new())
+        // A 403 only refuses a model, so the on-demand scan tries three candidates before it
+        // rejects the key; a 401 or 402 stops the sweep after the first replies.
+        let (cfg, most) = if code == 403 {
+            let on_demand = ProbeConfig::on_demand(None);
+            (
+                ProbeConfig {
+                    timeout: fast().timeout,
+                    ..on_demand
+                },
+                1 + 3,
+            )
+        } else {
+            (fast(), 1 + 2)
+        };
+        let err = scan::scan_provider(&agents, &target(&mock.base), &cfg, &CancelFlag::new())
             .unwrap_err()
             .to_string();
         assert!(
             err.contains(want) && !err.contains(SECRET_BODY),
             "{code}: {err}"
         );
-        assert!(mock.hits() <= 1 + 2, "{code}: {} requests", mock.hits());
+        assert!(mock.hits() <= most, "{code}: {} requests", mock.hits());
     }
 }
 
@@ -1008,22 +1022,32 @@ fn forbidden(kind: crate::provider::ErrorKind, retired: bool) -> crate::provider
 }
 
 #[test]
-fn a_403_chat_turn_records_the_model_only_with_an_entitlement_signal() {
+fn a_403_chat_turn_records_that_model_unentitled_and_a_401_records_nothing() {
     use crate::provider::ErrorKind::{AuthRejected, ModelUnentitled};
     let home = tmp("telemetry-403");
     let t = target("http://127.0.0.1:9/v1");
     seed(&home, &t, vec![verified_entry("a", 7)]);
-    // A credential rejection says nothing about the model: it stays usable.
-    assert_eq!(
-        failing_turn(&home, &t, forbidden(AuthRejected, false)),
-        "Verified"
-    );
-    let a = &cached_models(&home, &t)[0];
-    assert!(a.state == State::Verified && a.verdict == Some(Verdict::Verified));
+    // A 401 says nothing about the model: it stays usable.
     assert_eq!(
         failing_turn(&home, &t, provider_error(401, false, false)),
         "Verified"
     );
+    // Any 403 of a chat turn refuses that model only.
+    assert_eq!(
+        failing_turn(&home, &t, forbidden(AuthRejected, false)),
+        "ModelUnentitled"
+    );
+    seed(
+        &home,
+        &t,
+        vec![verified_entry("a", 7), verified_entry("b", 7)],
+    );
+    assert_eq!(
+        failing_turn(&home, &t, forbidden(ModelUnentitled, false)),
+        "ModelUnentitled"
+    );
+    let b = &cached_models(&home, &t)[1];
+    assert_eq!(b.verdict, Some(Verdict::Verified), "other models untouched");
     assert_eq!(
         failing_turn(&home, &t, forbidden(ModelUnentitled, false)),
         "ModelUnentitled"
@@ -1245,7 +1269,8 @@ fn a_refresh_whose_probe_is_rejected_stores_no_selectable_models() {
         assert!(err.contains(want), "{code}: {err}");
         assert!(!err.contains(SECRET_BODY), "{err}");
         assert!(cached_models(&home, &t).is_empty(), "{code}: stored a list");
-        assert_eq!(chat_requests(&mock), 1, "exactly one probe");
+        let probes = if code == 403 { 3 } else { 1 };
+        assert_eq!(chat_requests(&mock), probes, "{code}: probes sent");
     }
 }
 
@@ -1284,4 +1309,103 @@ fn a_refresh_with_no_active_model_probes_one_chat_model_and_stores_the_list() {
     assert_eq!(counts.unwrap(), (1, 4, false));
     assert_eq!(chat_requests(&mock), 1, "exactly one probe");
     assert_eq!(cached_models(&home, &t).len(), 5);
+}
+
+// ---- per-model refusal -------------------------------------------------------------------
+
+const OK_BODY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"hi"}}]}"#;
+
+/// Chat replies in request order: `codes[n]` answers the n-th chat request (the last repeats).
+fn sequenced_mock(models: usize, codes: Vec<u16>) -> Mock {
+    let list = model_list(models);
+    let seen = AtomicUsize::new(0);
+    Mock::start(move |line| {
+        if line.starts_with("GET") {
+            return Reply::Respond(200, list.clone());
+        }
+        let n = seen.fetch_add(1, Ordering::SeqCst).min(codes.len() - 1);
+        let body = if codes[n] == 200 {
+            OK_BODY
+        } else {
+            SECRET_BODY
+        };
+        Reply::Respond(codes[n], body.into())
+    })
+}
+
+fn scan_codes(mock: &Mock) -> Result<Vec<ModelEntry>, crate::error::AppError> {
+    let cfg = ProbeConfig {
+        timeout: Duration::from_millis(400),
+        ..ProbeConfig::on_demand(None)
+    };
+    scan::scan_provider(
+        &Agents::new(5),
+        &target(&mock.base),
+        &cfg,
+        &CancelFlag::new(),
+    )
+}
+
+#[test]
+fn a_403_on_the_top_model_refuses_only_it_and_the_next_model_validates_the_key() {
+    let mock = sequenced_mock(10, vec![403, 200]);
+    let entries = scan_codes(&mock).unwrap();
+    assert_eq!(entries.len(), 10);
+    assert_eq!(
+        mock.hits(),
+        1 + 2,
+        "one listing, then stop at the first 200"
+    );
+    let by = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
+    assert_eq!(by("model-00").verdict, Some(Verdict::ModelUnentitled));
+    assert_eq!(
+        by("model-00").state,
+        State::Unavailable,
+        "hidden from the picker"
+    );
+    assert_eq!(by("model-01").verdict, Some(Verdict::Verified));
+    let ready = entries
+        .iter()
+        .filter(|e| scan::entry_code(e) == "Unverified");
+    assert_eq!(ready.count(), 8, "unprobed models stay ready");
+}
+
+#[test]
+fn at_most_three_candidates_are_probed_and_all_refused_rejects_the_provider() {
+    let mock = sequenced_mock(10, vec![403]);
+    let err = scan_codes(&mock).unwrap_err().to_string();
+    assert!(
+        err.contains("AuthRejected") && !err.contains(SECRET_BODY),
+        "{err}"
+    );
+    assert_eq!(mock.hits(), 1 + 3);
+}
+
+#[test]
+fn a_401_rejects_the_provider_after_one_probe() {
+    let mock = sequenced_mock(10, vec![401, 200]);
+    let err = scan_codes(&mock).unwrap_err().to_string();
+    assert!(err.contains("AuthRejected"), "{err}");
+    assert_eq!(mock.hits(), 1 + 1);
+}
+
+#[test]
+fn a_404_on_every_candidate_is_not_a_rejected_key() {
+    let mock = sequenced_mock(10, vec![404]);
+    let entries = scan_codes(&mock).unwrap();
+    let refused = entries
+        .iter()
+        .filter(|e| e.verdict == Some(Verdict::ModelUnentitled))
+        .count();
+    assert_eq!(refused, 3);
+}
+
+#[test]
+fn a_403_on_the_listing_rejects_the_provider() {
+    let mock = status_mock(403, SECRET_BODY);
+    let err = scan_codes(&mock).unwrap_err().to_string();
+    assert!(
+        err.contains("AuthRejected") && !err.contains(SECRET_BODY),
+        "{err}"
+    );
 }

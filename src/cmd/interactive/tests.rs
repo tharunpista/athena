@@ -688,6 +688,7 @@ mod connect_tests {
                 http: &http,
                 env,
                 session_keys: BTreeMap::new(),
+                subscription: None,
             }),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1612,6 +1613,7 @@ mod first_run_tests {
             http: &http,
             env: &|_| None,
             session_keys: BTreeMap::new(),
+            subscription: None,
         };
         let mut cursor = Cursor::new(input.as_bytes().to_vec());
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1786,6 +1788,7 @@ mod lifecycle_tests {
                 http: &http,
                 env: &env,
                 session_keys: BTreeMap::new(),
+                subscription: None,
             }),
         };
         let mut broker = CredentialBroker::new();
@@ -1938,6 +1941,7 @@ fn a_persisted_revocation_keeps_the_key_away_from_the_broker_path() {
         http: &http,
         env: &|_| None,
         session_keys: BTreeMap::new(),
+        subscription: None,
     };
     let active = ActiveModel {
         provider: "ollama".into(),

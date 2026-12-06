@@ -59,6 +59,7 @@ fn boot(dir: &std::path::Path, input: &str) -> Said {
             http: &http,
             env: &env,
             session_keys: BTreeMap::new(),
+            subscription: None,
         }),
     };
     // A fresh broker per boot, as `run()` builds one per process: chat goes through it.

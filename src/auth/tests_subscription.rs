@@ -27,6 +27,7 @@ pub(crate) static MOCK: CliAdapter = CliAdapter {
     status_args: &["status"],
     turn_args: &["turn"],
     model_flag: Some("--model"),
+    signin: Some("mockcli login"),
     models: &["mock-*", "exact-model"],
 };
 

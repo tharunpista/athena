@@ -116,7 +116,7 @@ pub enum Verdict {
     Verified,
     /// A valid reply that needed the slow retry.
     Slow,
-    /// 401 or 403: the credential is bad, whatever the model.
+    /// 401, or a 401/403 on every probed model: the credential is bad, whatever the model.
     AuthRejected,
     /// 402 or a quota error: the account must be paid up.
     BillingRequired,
@@ -257,12 +257,10 @@ pub(crate) fn judge_error(err: &ProviderError) -> Verdict {
         return Verdict::BillingRequired;
     }
     match err.status {
-        // A 403 naming the model (not entitled, not available, not found) refuses that model
-        // only; any other 403, like a 401, rejects the credential.
-        Some(403) if err.kind == ErrorKind::ModelUnentitled || err.retired_hint => {
-            Verdict::ModelUnentitled
-        }
-        Some(401 | 403) => Verdict::AuthRejected,
+        // A 403 refuses the one model asked for (some providers entitle models one by one); only
+        // a 401, or every probed model refused, rejects the credential (see `scan_provider`).
+        Some(403) => Verdict::ModelUnentitled,
+        Some(401) => Verdict::AuthRejected,
         Some(402) => Verdict::BillingRequired,
         Some(410) => Verdict::ModelRetired,
         Some(404) if err.retired_hint => Verdict::ModelRetired,
@@ -286,6 +284,8 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Limit of the retry that a fast-pass timeout earns.
 pub const RETRY_TIMEOUT: Duration = Duration::from_secs(20);
 const RETRY_MAX_TOKENS: u32 = 16;
+/// Most chat models `/connect` and `/refresh-models` try before giving up on a key.
+pub const ON_DEMAND_PROBES: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct ProbeConfig {
@@ -299,6 +299,9 @@ pub struct ProbeConfig {
     pub retry_timeout: Duration,
     /// Tried first when the budget cannot cover every model (previously used ones).
     pub preferred: Vec<String>,
+    /// Probe the candidates one at a time in rank order and stop at the first valid reply: a
+    /// model the key is not entitled to must not stand in for the whole provider.
+    pub until_valid: bool,
 }
 
 impl Default for ProbeConfig {
@@ -310,16 +313,19 @@ impl Default for ProbeConfig {
             timeout: PROBE_TIMEOUT,
             retry_timeout: RETRY_TIMEOUT,
             preferred: Vec::new(),
+            until_valid: false,
         }
     }
 }
 
 impl ProbeConfig {
-    /// `/connect` and `/refresh-models`: list everything, probe only the model in use (if any).
-    /// A full sweep is `ProbeConfig::default()`.
+    /// `/connect` and `/refresh-models`: list everything, probe the model in use (if any) first
+    /// and then the best ranked, up to `ON_DEMAND_PROBES`, until one replies. A full sweep is
+    /// `ProbeConfig::default()`.
     pub fn on_demand(active: Option<&str>) -> Self {
         Self {
-            budget: usize::from(active.is_some()),
+            budget: ON_DEMAND_PROBES,
+            until_valid: true,
             preferred: active.map(str::to_owned).into_iter().collect(),
             ..Self::default()
         }
@@ -333,6 +339,8 @@ pub struct Job<'a> {
 
 pub struct ProbedModel {
     pub entry: ModelEntry,
+    /// The provider answered 401 or 403: it refused the key (or just this model).
+    pub refused: bool,
 }
 
 /// One probe request judged: the verdict and the time to the response headers.
@@ -340,17 +348,17 @@ fn probe_once(
     route: &provider::Route,
     job: &Job,
     (limit, max_tokens, accept_reasoning): (Duration, u32, bool),
-) -> (Verdict, u64) {
+) -> (Verdict, u64, bool) {
     let sent = (limit, max_tokens);
     match provider::probe_chat(route, job.target.key.as_ref(), &job.model, sent) {
         Ok(r) => {
             let ttfb = r.ttfb.as_millis() as u64;
             match validate_reply(&r.body, &job.model, accept_reasoning) {
-                Ok(()) => (Verdict::Verified, ttfb),
-                Err(why) => (Verdict::Malformed(why.into()), ttfb),
+                Ok(()) => (Verdict::Verified, ttfb, false),
+                Err(why) => (Verdict::Malformed(why.into()), ttfb, false),
             }
         }
-        Err(e) => (judge_error(&e), 0),
+        Err(e) => (judge_error(&e), 0, matches!(e.status, Some(401 | 403))),
     }
 }
 
@@ -381,28 +389,30 @@ fn run_job(
     cfg: &ProbeConfig,
     cancel: &CancelFlag,
     now: u64,
-) -> ModelEntry {
+) -> (ModelEntry, bool) {
     let (Ok(fast_route), Ok(slow_route)) =
         (job_route(fast, job, cancel), job_route(slow, job, cancel))
     else {
-        return refused(job, now);
+        return (refused(job, now), false);
     };
     let start = Instant::now();
-    let (mut verdict, mut ttfb) = probe_once(&fast_route, job, (cfg.timeout, 1, false));
+    let (mut verdict, mut ttfb, mut forbidden) =
+        probe_once(&fast_route, job, (cfg.timeout, 1, false));
     let mut total = start.elapsed().as_millis() as u64;
     // Only a timeout earns the retry; any HTTP answer (401, 404, 410, ...) is final.
     if verdict == Verdict::Degraded("Timeout".into()) && !cancel.is_cancelled() {
         let retry = Instant::now();
         let sent = (cfg.retry_timeout, RETRY_MAX_TOKENS, true);
-        (verdict, ttfb) = probe_once(&slow_route, job, sent);
+        (verdict, ttfb, forbidden) = probe_once(&slow_route, job, sent);
         total = retry.elapsed().as_millis() as u64;
         if verdict == Verdict::Verified {
             verdict = Verdict::Slow;
         }
     }
-    ModelEntry::discovered(&job.model)
+    let entry = ModelEntry::discovered(&job.model)
         .begin_probe()
-        .finish(verdict, now, total, ttfb)
+        .finish(verdict, now, total, ttfb);
+    (entry, forbidden)
 }
 
 enum Claim {
@@ -415,7 +425,7 @@ struct Shared<'a> {
     jobs: &'a [Job<'a>],
     queue: Mutex<VecDeque<usize>>,
     busy: Mutex<HashMap<&'a str, usize>>,
-    done: Mutex<Vec<(usize, ModelEntry)>>,
+    done: Mutex<Vec<(usize, ModelEntry, bool)>>,
     /// Providers whose credential or billing failed: their queued jobs are dropped.
     halted: Mutex<HashSet<&'a str>>,
 }
@@ -448,7 +458,7 @@ impl<'a> Shared<'a> {
         Claim::Job(i)
     }
 
-    fn finish(&self, i: usize, entry: ModelEntry) {
+    fn finish(&self, i: usize, (entry, refused): (ModelEntry, bool)) {
         if matches!(
             entry.verdict,
             Some(Verdict::AuthRejected | Verdict::BillingRequired)
@@ -463,7 +473,7 @@ impl<'a> Shared<'a> {
             }
         }
         if let Ok(mut done) = self.done.lock() {
-            done.push((i, entry));
+            done.push((i, entry, refused));
         }
     }
 }
@@ -480,8 +490,8 @@ fn worker(
             Claim::Done => return,
             Claim::Wait => std::thread::sleep(Duration::from_millis(10)),
             Claim::Job(i) => {
-                let entry = run_job(agents, &shared.jobs[i], cfg, cancel, now);
-                shared.finish(i, entry);
+                let probed = run_job(agents, &shared.jobs[i], cfg, cancel, now);
+                shared.finish(i, probed);
             }
         }
     }
@@ -516,19 +526,23 @@ pub fn probe_all(
     if cancel.is_cancelled() {
         return Err(AppError::Cancelled);
     }
-    let mut done: HashMap<usize, ModelEntry> = shared
+    let mut done: HashMap<usize, (ModelEntry, bool)> = shared
         .done
         .into_inner()
         .map_err(|_| AppError::Runtime("probe state poisoned".into()))?
         .into_iter()
+        .map(|(i, entry, refused)| (i, (entry, refused)))
         .collect();
     Ok(jobs
         .iter()
         .enumerate()
-        .map(|(i, job)| ProbedModel {
-            entry: done.remove(&i).unwrap_or_else(|| {
-                ModelEntry::discovered(&job.model).advance(State::PendingVerification)
-            }),
+        .map(|(i, job)| {
+            let (entry, refused) = done.remove(&i).unwrap_or_else(|| {
+                let pending =
+                    ModelEntry::discovered(&job.model).advance(State::PendingVerification);
+                (pending, false)
+            });
+            ProbedModel { entry, refused }
         })
         .collect())
 }

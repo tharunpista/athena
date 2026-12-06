@@ -27,6 +27,7 @@ use crate::provider::ChatTurn;
 
 const USAGE_NOTE: &str = "usage is managed by the vendor CLI";
 const DEFAULT_PLAN: &str = "unspecified";
+const DEFAULT_ACCOUNT: &str = "default";
 
 /// What a subscription command needs from outside: the adapter table, the directory the project
 /// lives in (a binary there is refused), the `PATH` to search, the cancel flag and the time one
@@ -123,12 +124,45 @@ fn binary_for(
     resolve_binary(adapter, seams.search_path, &protected)
 }
 
+/// The official CLIs `/connect` may offer: a sign-in command is known and the binary is found.
+pub(super) fn offered<'a>(paths: &AppPaths, seams: &Seams<'a>) -> Vec<&'a CliAdapter> {
+    seams
+        .adapters
+        .iter()
+        .filter(|a| a.signin.is_some() && binary_for(paths, seams, a).is_ok())
+        .collect()
+}
+
+/// `/connect` for a subscription: records `adapter`'s CLI when it reports a login. When it does
+/// not, the sign-in command is printed for the user to run; Athena never runs it, and nothing is
+/// recorded.
+pub(super) fn connect_cli(
+    paths: &AppPaths,
+    seams: &Seams,
+    adapter: &CliAdapter,
+    (out, err): (&mut dyn Write, &mut dyn Write),
+) -> Result<(), AppError> {
+    let (provider, account) = ids(adapter.provider, DEFAULT_ACCOUNT)?;
+    match connect(paths, seams, (&provider, &account), (None, None), out) {
+        Ok(()) => Ok(writeln!(out, "use: athena -m {provider}/<model>")?),
+        Err(e @ AppError::Config(_)) => {
+            writeln!(err, "athena: {e}")?;
+            let signin = adapter.signin.unwrap_or(adapter.binary);
+            Ok(writeln!(
+                err,
+                "sign in yourself with `{signin}`, then run /connect again"
+            )?)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn connect(
     paths: &AppPaths,
     seams: &Seams,
     (provider, account): (&AuthProviderId, &AccountId),
     (plan, expires_at): (Option<&str>, Option<u64>),
-    out: &mut impl Write,
+    out: &mut (impl Write + ?Sized),
 ) -> Result<(), AppError> {
     let adapter = adapter_for(seams.adapters, provider)?;
     let now = credentials::unix_now()?;

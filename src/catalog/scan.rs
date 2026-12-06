@@ -9,7 +9,7 @@ pub use super::cache::CRED_LABEL;
 use super::cache::{cache_path, ttl_secs, Cache, CacheKey};
 use super::{
     is_chat_model, judge_error, probe_all, same_model, Cap, Capabilities, Job, ModelEntry,
-    ProbeConfig, State, Target, Verdict, PROBE_TIMEOUT,
+    ProbeConfig, ProbedModel, State, Target, Verdict, PROBE_TIMEOUT,
 };
 use crate::auth::{AccountId, AuthProviderId};
 use crate::cancel::CancelFlag;
@@ -136,21 +136,51 @@ fn unverified(id: &str) -> ModelEntry {
 }
 
 /// A rejected credential or an unpaid account, as a fixed code: nothing else about it is shown.
-fn account_failure(entries: &[ModelEntry], provider: &str) -> Option<AppError> {
-    let message = entries.iter().find_map(|e| match e.verdict {
-        Some(Verdict::AuthRejected) => Some(provider::auth_rejected_message(None, provider)),
-        Some(Verdict::BillingRequired) => {
-            Some("BillingRequired: check the API key and billing".to_owned())
-        }
-        _ => None,
-    })?;
+/// A 401 rejects the credential; a 403 only refuses its model, unless every probed model got one.
+fn account_failure(probed: &[ProbedModel], provider: &str) -> Option<AppError> {
+    let rejected = || provider::auth_rejected_message(None, provider);
+    let message = probed
+        .iter()
+        .find_map(|p| match p.entry.verdict {
+            Some(Verdict::AuthRejected) => Some(rejected()),
+            Some(Verdict::BillingRequired) => {
+                Some("BillingRequired: check the API key and billing".to_owned())
+            }
+            _ => None,
+        })
+        .or_else(|| (!probed.is_empty() && probed.iter().all(|p| p.refused)).then(rejected))?;
     Some(AppError::Runtime(message))
+}
+
+/// Probes `jobs` one by one and stops after the first model whose refusal is not about that model
+/// alone (a valid reply, a bad key, billing, a timeout).
+fn probe_until_valid(
+    jobs: &[Job],
+    cfg: &ProbeConfig,
+    cancel: &CancelFlag,
+    now: u64,
+) -> Result<Vec<ProbedModel>, AppError> {
+    let mut probed = Vec::new();
+    for job in jobs {
+        let mut one = probe_all(std::slice::from_ref(job), cfg, cancel, now)?;
+        let Some(next) = one.pop() else { break };
+        let model_only = matches!(
+            next.entry.verdict,
+            Some(Verdict::ModelUnentitled | Verdict::ModelRetired)
+        );
+        probed.push(next);
+        if !model_only {
+            break;
+        }
+    }
+    Ok(probed)
 }
 
 /// Lists `target`'s models and probes the best `cfg.budget` chat ones (at least one, so the
 /// credential is always checked: a listing alone can accept any key); the other chat models stay
-/// `PendingVerification` (shown `[ready]`) and the rest are recorded as `NotChat`. Only `target`
-/// is contacted. A rejected credential or billing failure stops the scan and is returned as an error.
+/// `PendingVerification` (shown `[ready]`) and the rest are recorded as `NotChat`. With
+/// `cfg.until_valid` the candidates are tried in rank order until one replies. Only `target` is
+/// contacted. A rejected credential or billing failure stops the scan and is returned as an error.
 pub fn scan_provider(
     agents: &Agents,
     target: &Target,
@@ -178,14 +208,16 @@ pub fn scan_provider(
             model: model.clone(),
         })
         .collect();
-    let mut entries: Vec<ModelEntry> = probe_all(&jobs, cfg, cancel, now)?
-        .into_iter()
-        .map(|p| p.entry)
-        .collect();
-    if let Some(failure) = account_failure(&entries, &target.provider) {
+    let probed = if cfg.until_valid {
+        probe_until_valid(&jobs, cfg, cancel, now)?
+    } else {
+        probe_all(&jobs, cfg, cancel, now)?
+    };
+    if let Some(failure) = account_failure(&probed, &target.provider) {
         return Err(failure);
     }
-    entries.extend(chat.iter().skip(cfg.budget).map(|id| unverified(id)));
+    let mut entries: Vec<ModelEntry> = probed.into_iter().map(|p| p.entry).collect();
+    entries.extend(chat.iter().skip(entries.len()).map(|id| unverified(id)));
     entries.extend(other.iter().map(|id| {
         let verdict = Verdict::Malformed("NotChat".into());
         ModelEntry::discovered(id)
@@ -348,8 +380,8 @@ pub fn refresh_target(
 }
 
 /// The verdict a finished chat turn teaches: a reply is `Verified` (`Slow` past the probe
-/// timeout) unless it names another model; only a retired model or a 403 that refuses this model
-/// is a model-level failure. Any other error (wrong URL, unsupported parameter, bad key, rate
+/// timeout) unless it names another model; only a retired model or a 403 (which refuses this
+/// model, not the key) is a model-level failure. Any other error (wrong URL, unsupported parameter, bad key, rate
 /// limit, dropped connection) says nothing certain about the model.
 fn learned(result: &Result<ChatTurn, AppError>, model: &str, latency: Duration) -> Option<Verdict> {
     match result {
