@@ -1,0 +1,37 @@
+//! Command dispatch.
+
+mod auth;
+mod auth_oauth;
+mod auth_subscription;
+mod doctor;
+mod exec;
+mod interactive;
+mod models;
+mod scan_staged;
+mod sessions;
+#[cfg(test)]
+mod tests_auth_subscription;
+#[cfg(test)]
+mod tests_subscription_loops;
+
+use crate::cli::{Cli, Command, TerminalCaps};
+use crate::error::AppError;
+
+pub fn dispatch(cli: Cli, caps: TerminalCaps) -> Result<(), AppError> {
+    match &cli.command {
+        None if !(caps.stdin_tty && caps.stdout_tty) => Err(AppError::Usage(
+            "interactive mode needs a terminal on stdin and stdout; for headless use run `athena exec \"...\"`".into(),
+        )),
+        None => interactive::run(&cli),
+        Some(Command::Exec {
+            prompt,
+            json,
+            max_turns,
+        }) => exec::run(&cli, prompt.as_deref(), *json, *max_turns, caps),
+        Some(Command::Auth { action }) => auth::run(&cli, action, caps),
+        Some(Command::Models { provider, refresh }) => models::run(&cli, provider.as_deref(), *refresh),
+        Some(Command::Sessions { action }) => sessions::run(action),
+        Some(Command::Doctor) => doctor::run(&cli, caps),
+        Some(Command::ScanStaged) => scan_staged::run(),
+    }
+}

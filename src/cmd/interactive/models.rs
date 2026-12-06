@@ -1,0 +1,474 @@
+//! `/models`, `/models --failed`, `/refresh-models`, `/verify-model` and `/model`: switch the
+//! active model directly or pick from the verified models cached for connected providers.
+
+use std::io::{BufRead, Write};
+
+use super::connect::{ask, env_source, resolve_key};
+use super::{ActiveModel, Connect};
+use crate::auth::AuthProviderId;
+use crate::cancel::CancelFlag;
+use crate::catalog::cache::{cache_path, Cache, Lookup};
+use crate::catalog::scan::{self, entry_code, tags};
+use crate::catalog::{Cap, ModelEntry, ProbeConfig, State, Target, Verdict};
+use crate::cli::parse_model;
+use crate::config::{save_default_model, SecretString};
+use crate::credentials;
+use crate::error::AppError;
+use crate::provider;
+
+type Io<'a> = (&'a mut dyn BufRead, &'a mut dyn Write, &'a mut dyn Write);
+
+const NO_PROVIDERS: &str = "no providers connected — run /connect first";
+
+/// Validates `raw`, saves it as the default model and makes it active. Bad input, or a provider
+/// that needs a credential and has no usable one (missing, revoked, expired), changes nothing.
+fn activate(
+    c: &Connect,
+    raw: &str,
+    active: &mut Option<ActiveModel>,
+    err: &mut dyn Write,
+) -> Result<(), AppError> {
+    let parsed = match parse_model(raw) {
+        Ok(parsed) => parsed,
+        Err(e) => return Ok(writeln!(err, "invalid model: {e}")?),
+    };
+    let base_url = match provider::resolve_base_url(&parsed.provider, &c.providers) {
+        Ok(url) => url,
+        Err(e) => return Ok(writeln!(err, "athena: {e}")?),
+    };
+    match resolve_key(c, &parsed.provider) {
+        Ok(Some(_)) => {}
+        Ok(None) if base_url.starts_with("https://") => {
+            let name = &parsed.provider;
+            return Ok(writeln!(
+                err,
+                "no usable credential for provider `{name}`: run /connect"
+            )?);
+        }
+        Ok(None) => {}
+        Err(e) => return Ok(writeln!(err, "athena: {e}")?),
+    }
+    save_default_model(&c.paths.config_file, &parsed)?;
+    *active = Some(ActiveModel {
+        provider: parsed.provider,
+        model: parsed.model,
+        base_url,
+    });
+    Ok(())
+}
+
+/// Env, stored or in-session credential, or a configured provider entry. `ATHENA_API_KEY` is not
+/// provider-specific, so it never makes every provider count as connected.
+fn is_connected(c: &Connect, stored: &credentials::Store, name: &str) -> bool {
+    c.providers.contains_key(name)
+        || c.session_keys.contains_key(name)
+        || stored.contains_key(name)
+        || env_source(c, name).is_some()
+}
+
+fn key_for(c: &Connect, stored: &credentials::Store, name: &str) -> Option<SecretString> {
+    c.session_keys
+        .get(name)
+        .map(|k| SecretString::new(k.expose().to_owned()))
+        .or_else(|| env_source(c, name).and_then(|var| (c.env)(&var).map(SecretString::new)))
+        .or_else(|| {
+            stored
+                .get(name)
+                .map(|k| SecretString::new(String::clone(k)))
+        })
+}
+
+/// The OAuth session's access token for `name`, refreshed when due, when no key was found.
+fn session_key(c: &Connect, name: &str) -> Result<Option<SecretString>, AppError> {
+    let id = AuthProviderId::new(name)?;
+    Ok(credentials::or_session(None, &id, c.paths, c.http)?.map(|(_, key)| key))
+}
+
+/// One target per connected provider. The vault is read once; a provider that cannot be reached
+/// without a credential is reported by code and skipped.
+fn targets(c: &Connect, err: &mut dyn Write) -> Result<Vec<Target>, AppError> {
+    credentials::note_generic_key_ignored(c.env, err);
+    let stored = match credentials::load_credentials(c.paths) {
+        Ok(stored) => stored,
+        Err(e) => return Ok(writeln!(err, "athena: {e}").map(|()| Vec::new())?),
+    };
+    let mut out = Vec::new();
+    for name in provider::all_providers(&c.providers) {
+        if !is_connected(c, &stored, &name) {
+            continue;
+        }
+        let base_url = match provider::resolve_base_url(&name, &c.providers) {
+            Ok(url) => url,
+            Err(e) => {
+                writeln!(err, "{name}: {e}")?;
+                continue;
+            }
+        };
+        let key = match key_for(c, &stored, &name) {
+            Some(key) => Some(key),
+            None => match session_key(c, &name) {
+                Ok(key) => key,
+                Err(e) => {
+                    writeln!(err, "{name}: {e}")?;
+                    continue;
+                }
+            },
+        };
+        if key.is_none() && base_url.starts_with("https://") {
+            writeln!(err, "{name}: NoCredential")?;
+            continue;
+        }
+        out.push(Target {
+            provider: name,
+            base_url,
+            key,
+        });
+    }
+    Ok(out)
+}
+
+/// Each target's cached models; a miss is skipped. In an expired listing a `Verified` or `Slow`
+/// verdict is stale, so that model is back to ready; failed ones stay failed.
+fn cached(c: &Connect, targets: &[Target]) -> Vec<(String, Vec<ModelEntry>)> {
+    let home = &c.paths.athena_home;
+    let (fp, cache, now) = (
+        scan::fp_key(home),
+        Cache::load(&cache_path(home)),
+        scan::now_unix(),
+    );
+    targets
+        .iter()
+        .filter_map(
+            |t| match cache.lookup(&scan::cache_key(&fp, t), now, false) {
+                Lookup::Fresh(models) => Some((t.provider.clone(), models)),
+                Lookup::Expired(models) => Some((
+                    t.provider.clone(),
+                    models.into_iter().map(unstale).collect(),
+                )),
+                Lookup::Miss => None,
+            },
+        )
+        .collect()
+}
+
+fn unstale(m: ModelEntry) -> ModelEntry {
+    match m.verdict {
+        Some(Verdict::Verified | Verdict::Slow) => ModelEntry {
+            state: State::PendingVerification,
+            verdict: None,
+            latency_ms: None,
+            ..m
+        },
+        _ => m,
+    }
+}
+
+/// Verified, slow and not-yet-probed models can be chosen; failed ones cannot.
+fn selectable(m: &ModelEntry) -> bool {
+    match m.state {
+        State::Verified => m.caps.chat == Cap::Verified,
+        State::Slow => true,
+        State::PendingVerification => m.verdict.is_none(),
+        _ => false,
+    }
+}
+
+/// A model's status tag: `[verified 420ms]`, `[slow 12.1s]` or `[ready]` (listed, not yet used).
+fn status_tag(m: &ModelEntry) -> String {
+    match (m.state, m.latency_ms) {
+        (State::Slow, Some(ms)) => format!("[slow {:.1}s]", ms as f64 / 1000.0),
+        (State::Slow, None) => "[slow]".into(),
+        (State::PendingVerification, _) => "[ready]".into(),
+        (_, Some(ms)) => format!("[verified {ms}ms]"),
+        (_, None) => "[verified]".into(),
+    }
+}
+
+/// `provider/model` of every selectable model (verified first, then slow, then
+/// ready), printed grouped by provider.
+fn list_verified(
+    c: &Connect,
+    targets: &[Target],
+    out: &mut dyn Write,
+) -> Result<Vec<String>, AppError> {
+    let mut entries = Vec::new();
+    for (name, models) in cached(c, targets) {
+        let mut good: Vec<&ModelEntry> = models.iter().filter(|m| selectable(m)).collect();
+        good.sort_by_key(|m| match m.state {
+            State::Verified => 0,
+            State::Slow => 1,
+            _ => 2,
+        });
+        if good.is_empty() {
+            continue;
+        }
+        writeln!(out, "{name}")?;
+        for m in good {
+            entries.push(format!("{name}/{}", m.id));
+            let shown = [tags(&m.caps), status_tag(m)].join(" ");
+            writeln!(out, "  {}. {} {}", entries.len(), m.id, shown.trim_start())?;
+        }
+    }
+    Ok(entries)
+}
+
+/// Models that are not verified, unavailable or retired, each with a fixed code.
+fn failed(c: &Connect, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), AppError> {
+    let targets = targets(c, err)?;
+    let mut any = false;
+    for (name, models) in cached(c, &targets) {
+        for m in models.iter().filter(|m| !selectable(m)) {
+            any = true;
+            writeln!(out, "{name}/{} {}", m.id, entry_code(m))?;
+        }
+    }
+    if !any {
+        writeln!(err, "no failed models cached")?;
+    }
+    Ok(())
+}
+
+pub(super) fn run(
+    c: &Connect,
+    arg: &str,
+    active: &mut Option<ActiveModel>,
+    (input, out, err): Io,
+) -> Result<(), AppError> {
+    match arg {
+        "--failed" => return failed(c, out, err),
+        "" => {}
+        _ => return activate(c, arg, active, err),
+    }
+    let targets = targets(c, err)?;
+    if targets.is_empty() {
+        return Ok(writeln!(err, "{NO_PROVIDERS}")?);
+    }
+    let entries = list_verified(c, &targets, out)?;
+    if entries.is_empty() {
+        return Ok(writeln!(
+            err,
+            "no verified models cached — run /refresh-models"
+        )?);
+    }
+    let answer = ask(
+        input,
+        err,
+        "model (number or provider/model, blank to cancel): ",
+    )?;
+    if answer.is_empty() {
+        return Ok(());
+    }
+    match answer.parse::<usize>() {
+        Ok(n) => match n.checked_sub(1).and_then(|i| entries.get(i)) {
+            Some(entry) => activate(c, entry, active, err),
+            None => Ok(writeln!(err, "unknown model choice")?),
+        },
+        Err(_) => activate(c, &answer, active, err),
+    }
+}
+
+/// `/refresh-models`: a fresh listing of connected providers, bypassing the cache. Only the active
+/// model is probed; `--probe` sweeps every chat model.
+pub(super) fn refresh(
+    c: &Connect,
+    arg: &str,
+    (cancel, active): (&CancelFlag, Option<&ActiveModel>),
+    (out, err): (&mut dyn Write, &mut dyn Write),
+) -> Result<(), AppError> {
+    let sweep = match arg {
+        "" => false,
+        "--probe" => true,
+        _ => return Ok(writeln!(err, "usage: /refresh-models [--probe]")?),
+    };
+    let targets = targets(c, err)?;
+    if targets.is_empty() {
+        return Ok(writeln!(err, "{NO_PROVIDERS}")?);
+    }
+    for t in &targets {
+        let in_use = active.filter(|a| a.provider == t.provider);
+        let cfg = if sweep {
+            ProbeConfig::default()
+        } else {
+            ProbeConfig::on_demand(in_use.map(|a| a.model.as_str()))
+        };
+        match scan::refresh_target(c.http, &c.paths.athena_home, t, &cfg, cancel) {
+            Ok((good, bad, probe_timed_out)) => {
+                writeln!(out, "{}: {good} verified, {bad} not verified", t.provider)?;
+                if probe_timed_out {
+                    writeln!(out, "{}: {}", t.provider, scan::PROBE_TIMEOUT_NOTE)?;
+                }
+            }
+            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+            Err(e) => writeln!(err, "{}: refresh failed ({e})", t.provider)?,
+        }
+    }
+    Ok(())
+}
+
+/// `/verify-model <provider/model>`: one live chat probe of a model on a connected provider. Its
+/// verdict is recorded in the cache; one line shows the fixed code (and latency when usable).
+pub(super) fn verify(
+    c: &Connect,
+    arg: &str,
+    cancel: &CancelFlag,
+    (out, err): (&mut dyn Write, &mut dyn Write),
+) -> Result<(), AppError> {
+    const USAGE: &str = "usage: /verify-model <provider/model> (a connected provider)";
+    let Ok(parsed) = parse_model(arg) else {
+        return Ok(writeln!(err, "{USAGE}")?);
+    };
+    let Some(target) = targets(c, err)?
+        .into_iter()
+        .find(|t| t.provider == parsed.provider)
+    else {
+        return Ok(writeln!(err, "{USAGE}")?);
+    };
+    match scan::verify_model(&c.paths.athena_home, &target, &parsed.model, cancel) {
+        Ok((verdict @ (Verdict::Verified | Verdict::Slow), ms)) => {
+            writeln!(out, "{arg}: {} {ms}ms", scan::code(&verdict))?
+        }
+        Ok((verdict, _)) => writeln!(out, "{arg}: {}", scan::code(&verdict))?,
+        Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+        Err(e) => writeln!(err, "{arg}: verify failed ({e})")?,
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(state: State, verdict: Option<Verdict>, latency_ms: Option<u64>) -> ModelEntry {
+        ModelEntry {
+            state,
+            verdict,
+            latency_ms,
+            ..ModelEntry::discovered("m")
+        }
+    }
+
+    #[test]
+    fn slow_and_ready_models_are_selectable_and_labelled_failed_ones_are_not() {
+        let slow = entry(State::Slow, Some(Verdict::Slow), Some(12_400));
+        let unverified = entry(State::PendingVerification, None, None);
+        assert!(selectable(&slow) && selectable(&unverified));
+        assert_eq!(status_tag(&slow), "[slow 12.4s]");
+        assert_eq!(status_tag(&unverified), "[ready]");
+        let fast = entry(State::Verified, Some(Verdict::Verified), Some(420));
+        assert_eq!(status_tag(&fast), "[verified 420ms]");
+        for failed in [
+            entry(
+                State::Degraded,
+                Some(Verdict::Degraded("Timeout".into())),
+                None,
+            ),
+            entry(State::Unavailable, Some(Verdict::AuthRejected), None),
+            entry(State::Expired, None, None),
+        ] {
+            assert!(!selectable(&failed), "{failed:?}");
+        }
+    }
+
+    #[test]
+    fn expired_entries_keep_terminal_verdicts_and_otherwise_read_expired() {
+        for (verdict, code) in [
+            (Verdict::ModelRetired, "ModelRetired"),
+            (Verdict::ModelUnentitled, "ModelUnentitled"),
+            (Verdict::AuthRejected, "AuthRejected"),
+            (Verdict::BillingRequired, "BillingRequired"),
+        ] {
+            assert_eq!(
+                entry_code(&entry(State::Expired, Some(verdict), None)),
+                code
+            );
+        }
+        assert_eq!(entry_code(&entry(State::Expired, None, None)), "Expired");
+        let timeout = Verdict::Degraded("Timeout".into());
+        assert_eq!(
+            entry_code(&entry(State::Expired, Some(timeout), None)),
+            "Expired"
+        );
+    }
+
+    const KEY: &str = "sk-test-MODELGATE-0001";
+
+    struct Home(std::path::PathBuf);
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup(tag: &str) -> (Home, crate::config::AppPaths) {
+        let dir = std::env::temp_dir().join(format!("athena-model-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = crate::config::AppPaths {
+            athena_home: dir.clone(),
+            config_file: dir.join("config.toml"),
+            sessions_dir: dir.clone(),
+        };
+        (Home(dir), paths)
+    }
+
+    fn current() -> Option<ActiveModel> {
+        Some(ActiveModel {
+            provider: "ollama".into(),
+            model: "before".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+        })
+    }
+
+    /// Runs `/model <raw>` and returns the active model afterwards, stderr and whether config was saved.
+    fn choose(paths: &crate::config::AppPaths, raw: &str) -> (Option<ActiveModel>, String, bool) {
+        let http = provider::Agents::new(5);
+        let c = Connect {
+            providers: std::collections::BTreeMap::new(),
+            paths,
+            http: &http,
+            env: &|_| None,
+            session_keys: std::collections::BTreeMap::new(),
+        };
+        let mut active = current();
+        let mut err = Vec::new();
+        activate(&c, raw, &mut active, &mut err).unwrap();
+        let saved = paths.config_file.exists();
+        (active, String::from_utf8(err).unwrap(), saved)
+    }
+
+    #[test]
+    fn a_revoked_provider_is_refused_and_the_active_model_is_unchanged() {
+        use crate::auth::{AccountId, AuthProviderId};
+        let (_home, paths) = setup("revoked");
+        credentials::save_credential(&paths, "openai", &SecretString::new(KEY.into())).unwrap();
+        let (id, account) = (AuthProviderId::new("openai").unwrap(), AccountId::default());
+        let fp = crate::scanner::FingerprintKey::unkeyed();
+        credentials::revoke_credential(&paths, &fp, &id, &account).unwrap();
+        let (active, err, saved) = choose(&paths, "openai/gpt-4o");
+        assert_eq!(active.map(|a| a.model).as_deref(), Some("before"));
+        assert!(err.contains("revoked") && !err.contains(KEY), "{err}");
+        assert!(!saved, "a refused choice must not become the default");
+    }
+
+    #[test]
+    fn a_provider_with_no_credential_is_refused_and_a_usable_one_activates() {
+        let (_home, paths) = setup("missing");
+        let (active, err, saved) = choose(&paths, "openai/gpt-4o");
+        assert_eq!(active.map(|a| a.model).as_deref(), Some("before"));
+        assert!(err.contains("openai") && err.contains("/connect"), "{err}");
+        assert!(!saved);
+        credentials::save_credential(&paths, "openai", &SecretString::new(KEY.into())).unwrap();
+        let (active, err, saved) = choose(&paths, "openai/gpt-4o");
+        assert_eq!(active.map(|a| a.model), Some("gpt-4o".to_owned()), "{err}");
+        assert!(saved);
+    }
+
+    #[test]
+    fn a_local_provider_that_needs_no_key_still_activates() {
+        let (_home, paths) = setup("local");
+        let (active, err, saved) = choose(&paths, "ollama/llama3");
+        assert_eq!(active.map(|a| a.model), Some("llama3".to_owned()), "{err}");
+        assert!(saved);
+    }
+}

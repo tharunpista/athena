@@ -1,0 +1,369 @@
+//! Session persistence end to end against a loopback mock provider (no real network).
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+mod common;
+use common::accept_within;
+
+use serde_json::{json, Value};
+
+struct Sandbox {
+    root: PathBuf,
+}
+
+impl Sandbox {
+    fn new(label: &str, port: u16) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "athena-sess-{}-{nanos}-{label}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::create_dir_all(root.join("ws")).unwrap();
+        let config = format!("[providers.ollama]\nbase_url = \"http://127.0.0.1:{port}/v1\"\n");
+        fs::write(root.join("home").join("config.toml"), config).unwrap();
+        Self { root }
+    }
+
+    fn ws(&self) -> PathBuf {
+        self.root.join("ws")
+    }
+
+    /// Runs `athena` with the workspace as cwd and piped, empty stdin (not a terminal).
+    fn run(&self, args: &[&str]) -> Output {
+        let home = self.root.join("home");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_athena"));
+        cmd.args(args)
+            .current_dir(self.ws())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("ATHENA_HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for var in [
+            "ATHENA_API_KEY",
+            "OLLAMA_API_KEY",
+            "ATHENA_MODEL",
+            "ATHENA_MODE",
+            "ATHENA_MAX_TURNS",
+        ] {
+            cmd.env_remove(var);
+        }
+        let child = cmd.spawn().expect("athena runs");
+        child.wait_with_output().unwrap()
+    }
+
+    /// Only config.toml and the files the test itself expects may exist.
+    fn assert_only(&self, created_in_ws: &[&str]) {
+        let mut found = Vec::new();
+        collect(&self.root, &self.root, &mut found);
+        found.sort();
+        let mut want: Vec<String> = vec!["home/config.toml".into()];
+        want.extend(created_in_ws.iter().map(|f| {
+            f.strip_prefix("../")
+                .map_or(format!("ws/{f}"), str::to_owned)
+        }));
+        want.sort();
+        assert_eq!(found, want);
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn collect(base: &Path, dir: &Path, out: &mut Vec<String>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect(base, &path, out);
+        } else {
+            let rel = path.strip_prefix(base).unwrap();
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+fn sse(deltas: &[Value]) -> String {
+    let mut body = String::new();
+    for delta in deltas {
+        body.push_str(&format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": delta}]})
+        ));
+    }
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+fn tool_call_response(name: &str, args: &Value) -> String {
+    let text = args.to_string();
+    let (a, b) = text.split_at(text.len() / 2);
+    sse(&[
+        json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+            "function": {"name": name, "arguments": a}}]}),
+        json!({"tool_calls": [{"index": 0, "function": {"arguments": b}}]}),
+    ])
+}
+
+fn text_response(text: &str) -> String {
+    sse(&[json!({"content": text})])
+}
+
+/// Serves one scripted SSE response per connection; the handle yields every request body.
+fn mock_server(responses: Vec<String>) -> (u16, JoinHandle<Vec<Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for response in responses {
+            let mut conn = accept_within(&listener, Duration::from_secs(10))
+                .expect("mock server: no connection within 10s");
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                conn.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let head_text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            let len: usize = head_text
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0u8; len];
+            conn.read_exact(&mut body).unwrap();
+            bodies.push(serde_json::from_slice(&body).unwrap());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{response}"
+            );
+            conn.write_all(reply.as_bytes()).unwrap();
+        }
+        bodies
+    });
+    (port, handle)
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+const API_KEY: &str = "sk-super-secret-key-123";
+
+impl Sandbox {
+    /// Like `run` but with an API key in the environment.
+    fn run_with_key(&self, args: &[&str]) -> Output {
+        let home = self.root.join("home");
+        Command::new(env!("CARGO_BIN_EXE_athena"))
+            .args(args)
+            .current_dir(self.ws())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("ATHENA_HOME", &home)
+            .env("OLLAMA_API_KEY", API_KEY)
+            .env_remove("ATHENA_API_KEY")
+            .env_remove("ATHENA_MODEL")
+            .env_remove("ATHENA_MODE")
+            .env_remove("ATHENA_MAX_TURNS")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("athena runs")
+            .wait_with_output()
+            .unwrap()
+    }
+}
+
+fn write_call() -> String {
+    tool_call_response(
+        "write_file",
+        &json!({"path": "out.txt", "content": "hello"}),
+    )
+}
+
+fn session_id(out: &Output) -> String {
+    text(&out.stderr)
+        .lines()
+        .find_map(|l| l.strip_prefix("session: "))
+        .expect("stderr names the session")
+        .trim()
+        .to_owned()
+}
+
+fn session_rel(id: &str) -> String {
+    format!("../home/sessions/{id}.jsonl")
+}
+
+fn session_lines(sb: &Sandbox, id: &str) -> Vec<Value> {
+    fs::read_to_string(sb.ws().join(session_rel(id)))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn modified(sb: &Sandbox, id: &str) -> u64 {
+    fs::metadata(sb.ws().join(session_rel(id)))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+fn exec_saves_a_secret_free_two_message_session_and_lists_it() {
+    let (port, server) = mock_server(vec![text_response("hello")]);
+    let sb = Sandbox::new("save", port);
+    let out = sb.run_with_key(&["--model", "ollama/m", "exec", "hi"]);
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout).trim(),
+        "hello",
+        "stdout carries only model text"
+    );
+    let id = session_id(&out);
+    sb.assert_only(&[&session_rel(&id)]);
+    assert!(
+        !sb.ws().join(".athena").exists(),
+        "nothing may be written into the project"
+    );
+    let raw = fs::read_to_string(sb.ws().join(session_rel(&id))).unwrap();
+    assert!(!raw.contains(API_KEY) && !raw.to_lowercase().contains("authorization"));
+
+    let list = sb.run(&["sessions", "list"]);
+    assert_eq!(list.status.code(), Some(0));
+    assert_eq!(
+        text(&list.stdout).trim(),
+        format!("{id}  messages=2  modified={}", modified(&sb, &id))
+    );
+}
+
+#[test]
+fn resume_sends_earlier_messages_and_grows_the_session_to_four() {
+    let (port, server) = mock_server(vec![text_response("one"), text_response("two")]);
+    let sb = Sandbox::new("resume", port);
+    let first = sb.run(&["--model", "ollama/m", "exec", "first prompt"]);
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
+    let id = session_id(&first);
+    let flag = format!("--resume={id}");
+    let second = sb.run(&["--model", "ollama/m", &flag, "exec", "again"]);
+    let bodies = server.join().unwrap();
+    assert_eq!(second.status.code(), Some(0), "{}", text(&second.stderr));
+    assert!(bodies[1].to_string().contains("first prompt"));
+    let sent = bodies[1]["messages"].as_array().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[2]["content"], "again");
+    assert_eq!(session_lines(&sb, &id).len(), 4);
+    sb.assert_only(&[&session_rel(&id)]);
+}
+
+#[test]
+fn bare_resume_continues_the_latest_session() {
+    let (port, server) = mock_server(vec![text_response("one"), text_response("two")]);
+    let sb = Sandbox::new("latest", port);
+    let id = session_id(&sb.run(&["--model", "ollama/m", "exec", "first prompt"]));
+    let out = sb.run(&["--model", "ollama/m", "--resume", "exec", "again"]);
+    let bodies = server.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(bodies[1].to_string().contains("first prompt"));
+    assert_eq!(session_lines(&sb, &id).len(), 4);
+}
+
+#[test]
+fn resume_with_no_sessions_exits_2_and_writes_nothing() {
+    let sb = Sandbox::new("nosess", 1);
+    for flag in ["--resume", "--resume=ghost"] {
+        let out = sb.run(&["--model", "ollama/m", flag, "exec", "again"]);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    }
+    sb.assert_only(&[]);
+}
+
+#[test]
+fn a_failed_resumed_run_leaves_the_prior_transcript_intact() {
+    let (port, server) = mock_server(vec![text_response("one"), write_call()]);
+    let sb = Sandbox::new("keep", port);
+    let id = session_id(&sb.run(&["--model", "ollama/m", "exec", "first prompt"]));
+    let before = fs::read_to_string(sb.ws().join(session_rel(&id))).unwrap();
+    let flag = format!("--resume={id}");
+    let args = [
+        "--model", "ollama/m", "--mode", "manual", &flag, "exec", "write it",
+    ];
+    let out = sb.run(&args);
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
+    let after = fs::read_to_string(sb.ws().join(session_rel(&id))).unwrap();
+    assert_eq!(after, before);
+    sb.assert_only(&[&session_rel(&id)]);
+}
+
+#[test]
+fn a_new_session_that_fails_writes_nothing() {
+    let (port, server) = mock_server(vec![write_call()]);
+    let sb = Sandbox::new("failnew", port);
+    let out = sb.run(&["--model", "ollama/m", "--mode", "manual", "exec", "go"]);
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
+    sb.assert_only(&[]);
+}
+
+#[test]
+fn json_mode_reports_the_session_as_an_event_on_stdout() {
+    let (port, server) = mock_server(vec![text_response("hello")]);
+    let sb = Sandbox::new("jsonid", port);
+    let out = sb.run(&["--model", "ollama/m", "exec", "--json", "hi"]);
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let first: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    assert_eq!(first["type"], "session");
+    let id = first["id"].as_str().unwrap();
+    assert!(sb.ws().join(session_rel(id)).exists());
+}
+
+#[test]
+fn export_prints_json_and_delete_removes_once() {
+    let (port, server) = mock_server(vec![text_response("hello")]);
+    let sb = Sandbox::new("export", port);
+    let id = session_id(&sb.run(&["--model", "ollama/m", "exec", "hi"]));
+    server.join().unwrap();
+
+    let export = sb.run(&["sessions", "export", &id]);
+    assert_eq!(export.status.code(), Some(0), "{}", text(&export.stderr));
+    let value: Value = serde_json::from_str(&text(&export.stdout)).unwrap();
+    assert_eq!(value["id"], id.as_str());
+    assert_eq!(value["messages"].as_array().unwrap().len(), 2);
+
+    let del = sb.run(&["sessions", "delete", &id]);
+    assert_eq!(del.status.code(), Some(0), "{}", text(&del.stderr));
+    assert_eq!(text(&del.stdout).trim(), format!("deleted session {id}"));
+    assert_eq!(sb.run(&["sessions", "delete", &id]).status.code(), Some(2));
+    assert_eq!(sb.run(&["sessions", "export", &id]).status.code(), Some(2));
+    sb.assert_only(&[]);
+}
+
+#[test]
+fn list_in_an_empty_workspace_says_so_and_creates_no_se_dir() {
+    let sb = Sandbox::new("empty", 1);
+    let out = sb.run(&["sessions", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout).trim(), "no saved sessions");
+    assert!(!sb.ws().join(".athena").exists());
+    sb.assert_only(&[]);
+}

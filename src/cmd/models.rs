@@ -1,0 +1,257 @@
+//! `athena models`: list what each provider offers, live.
+
+use std::io::Write;
+
+use crate::cancel::CancelFlag;
+use crate::catalog::scan;
+use crate::catalog::{ProbeConfig, Target};
+use crate::cli::Cli;
+use crate::config::{process_env, AppPaths, Config, Env};
+use crate::credentials;
+use crate::error::AppError;
+use crate::provider;
+
+/// Providers that are configured or have a credential.
+fn default_targets(config: &Config, env: Env, paths: &AppPaths) -> Result<Vec<String>, AppError> {
+    let mut targets = Vec::new();
+    for name in provider::known_providers(&config.providers) {
+        let wanted = config.providers.contains_key(&name)
+            || credentials::lookup(&name, env, paths)?.is_some();
+        if wanted {
+            targets.push(name);
+        }
+    }
+    Ok(targets)
+}
+
+/// An explicit name is queried as given; otherwise only configured or credentialed providers.
+fn select_targets(
+    requested: Option<&str>,
+    config: &Config,
+    env: Env,
+    paths: &AppPaths,
+) -> Result<Vec<String>, AppError> {
+    let targets = match requested {
+        Some(name) => vec![name.to_owned()],
+        None => default_targets(config, env, paths)?,
+    };
+    if targets.is_empty() {
+        return Err(AppError::Config(
+            "no providers to query: run `athena auth login <provider>` or configure one".into(),
+        ));
+    }
+    Ok(targets)
+}
+
+fn list_one(
+    agent: &provider::Agents,
+    config: &Config,
+    paths: &AppPaths,
+    name: &str,
+) -> Result<Vec<String>, AppError> {
+    let base_url = provider::resolve_base_url(name, &config.providers)?;
+    let key = credentials::lookup(name, &process_env, paths)?.map(|(_, key)| key);
+    // No key means no request: https providers fail here, local http ones go unauthenticated.
+    super::exec::check_credential(name, &base_url, key.is_some())?;
+    provider::list_models_with(&agent.route(name, &base_url)?, key.as_ref())
+}
+
+/// `--refresh`: live semantic verification, then an atomic cache update. Counts only.
+fn refresh_one(
+    agent: &provider::Agents,
+    config: &Config,
+    paths: &AppPaths,
+    name: &str,
+) -> Result<String, AppError> {
+    let base_url = provider::resolve_base_url(name, &config.providers)?;
+    let key = credentials::lookup(name, &process_env, paths)?.map(|(_, key)| key);
+    super::exec::check_credential(name, &base_url, key.is_some())?;
+    let target = Target {
+        provider: name.to_owned(),
+        base_url,
+        key,
+    };
+    let cancel = CancelFlag::new();
+    let (good, bad, probe_timed_out) = scan::refresh_target(
+        agent,
+        &paths.athena_home,
+        &target,
+        &ProbeConfig::default(),
+        &cancel,
+    )?;
+    let note = if probe_timed_out {
+        format!(
+            "
+{name}: {}",
+            scan::PROBE_TIMEOUT_NOTE
+        )
+    } else {
+        String::new()
+    };
+    Ok(format!("{name}: {good} verified, {bad} not verified{note}"))
+}
+
+/// One line per result: model ids for a listing, a count summary for `--refresh`.
+fn query_one(
+    refresh: bool,
+    several: bool,
+    (agent, config, paths): (&provider::Agents, &Config, &AppPaths),
+    name: &str,
+) -> Result<Vec<String>, AppError> {
+    if refresh {
+        return refresh_one(agent, config, paths, name).map(|line| vec![line]);
+    }
+    let ids = list_one(agent, config, paths, name)?;
+    Ok(ids
+        .into_iter()
+        .map(|id| if several { format!("{name}/{id}") } else { id })
+        .collect())
+}
+
+pub fn run(cli: &Cli, requested: Option<&str>, refresh: bool) -> Result<(), AppError> {
+    let cwd = std::env::current_dir()?;
+    let config = Config::load(cli, None, &cwd)?;
+    let paths = AppPaths::from_lookup(&process_env, &cwd)?;
+    let targets = select_targets(requested, &config, &process_env, &paths)?;
+    credentials::note_generic_key_ignored(&process_env, &mut std::io::stderr());
+    let several = targets.len() > 1;
+    let mut failed = 0;
+    let agent = provider::Agents::new(config.timeout_secs);
+    let mut out = std::io::stdout();
+    for name in &targets {
+        match query_one(refresh, several, (&agent, &config, &paths), name) {
+            Ok(lines) => {
+                for line in lines {
+                    writeln!(out, "{line}")?;
+                }
+            }
+            Err(err) if several => {
+                failed += 1;
+                let _ = writeln!(std::io::stderr(), "athena: {name}: {err}");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if failed == targets.len() {
+        return Err(AppError::Runtime("every provider failed".into()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use clap::Parser;
+
+    use super::*;
+    use crate::cmd::interactive::mock::{Beh, Mock};
+    use crate::provider::resolve_base_url;
+
+    fn setup(home: &Path, config_toml: &str) -> (Config, AppPaths) {
+        let home = home.to_string_lossy().into_owned();
+        let env = move |key: &str| (key == "ATHENA_HOME").then(|| home.clone());
+        let cli = Cli::try_parse_from(["athena"]).unwrap();
+        let paths = AppPaths::from_lookup(&env, Path::new(".")).unwrap();
+        let (_, config) =
+            Config::load_with(&cli, None, &env, &paths.config_file, Ok(config_toml.into()))
+                .unwrap();
+        (config, paths)
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn unique_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("athena-models-{}-{label}", std::process::id()))
+    }
+
+    #[test]
+    fn nothing_configured_means_no_targets_and_a_config_error() {
+        let (config, paths) = setup(&unique_dir("none"), "");
+        assert!(default_targets(&config, &no_env, &paths)
+            .unwrap()
+            .is_empty());
+        let err = select_targets(None, &config, &no_env, &paths).unwrap_err();
+        assert!(matches!(&err, AppError::Config(m) if m.starts_with("no providers to query")));
+    }
+
+    #[test]
+    fn explicit_ollama_is_a_target_without_config_or_key() {
+        let (config, paths) = setup(&unique_dir("explicit"), "");
+        assert_eq!(
+            select_targets(Some("ollama"), &config, &no_env, &paths).unwrap(),
+            ["ollama"]
+        );
+        assert_eq!(
+            resolve_base_url("ollama", &config.providers).unwrap(),
+            "http://localhost:11434/v1"
+        );
+    }
+
+    #[test]
+    fn https_provider_without_a_credential_fails_before_any_request() {
+        let toml = "[providers.acme-nokey]
+base_url = \"https://api.acme.test/v1\"
+";
+        let (config, paths) = setup(&unique_dir("nokey"), toml);
+        let agent = provider::Agents::new(1);
+        let err = list_one(&agent, &config, &paths, "acme-nokey").unwrap_err();
+        assert!(
+            matches!(&err, AppError::Config(m) if m
+                == "no credential for provider `acme-nokey`: run `athena auth login acme-nokey`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn stored_credential_without_config_entry_is_included() {
+        let dir = unique_dir("stored");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("credentials.json"), r#"{"groq":"k"}"#).unwrap();
+        let (config, paths) = setup(&dir, "");
+        let targets = default_targets(&config, &no_env, &paths).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(targets, ["groq"]);
+    }
+
+    static MIX: [(&str, Beh); 3] = [
+        ("good-model", Beh::Good),
+        ("retired-model", Beh::Status(410, "BODYTEXT-gone")),
+        ("text-embed-3", Beh::Good),
+    ];
+    static REJECTED: [(&str, Beh); 2] = [
+        ("a-model", Beh::Status(401, "BODYTEXT-secret")),
+        ("b-model", Beh::Status(401, "BODYTEXT-secret")),
+    ];
+
+    fn refresh_with(models: &'static [(&'static str, Beh)], label: &str) -> Result<String, String> {
+        let mock = Mock::start(models);
+        let dir = unique_dir(label);
+        let toml = format!(
+            "[providers.ollama]
+base_url = \"{}\"
+",
+            mock.base
+        );
+        let (config, paths) = setup(&dir, &toml);
+        let agent = provider::Agents::new(5);
+        let line = refresh_one(&agent, &config, &paths, "ollama").map_err(|e| e.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        line
+    }
+
+    #[test]
+    fn refresh_prints_only_counts_and_never_a_body_or_a_model_id() {
+        let line = refresh_with(&MIX, "refresh-ok").unwrap();
+        assert_eq!(line, "ollama: 1 verified, 2 not verified");
+    }
+
+    #[test]
+    fn a_refresh_the_provider_rejects_fails_with_a_fixed_code_not_the_body() {
+        let err = refresh_with(&REJECTED, "refresh-401").unwrap_err();
+        assert!(err.contains("AuthRejected"), "{err}");
+        assert!(!err.contains("BODYTEXT"), "{err}");
+    }
+}

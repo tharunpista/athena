@@ -1,0 +1,296 @@
+//! `athena exec`: one request through the agent loop, headless.
+
+use std::io::{IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use super::auth_subscription::{self, Seams};
+use crate::agent;
+use crate::auth::AuthProviderId;
+use crate::broker::CredentialBroker;
+use crate::cancel::{self, CancelFlag};
+use crate::catalog::scan;
+use crate::cli::{Cli, ModelRef, TerminalCaps};
+use crate::config::{process_env, AppPaths, Config, SecretString};
+use crate::credentials;
+use crate::error::AppError;
+use crate::provider;
+use crate::scanner;
+use crate::sessions;
+use crate::tools::{self, ToolCtx};
+
+const MAX_STDIN_PROMPT: u64 = 1024 * 1024;
+
+fn read_prompt(prompt: Option<&str>, caps: TerminalCaps) -> Result<String, AppError> {
+    let text = match prompt {
+        Some(text) => text.to_owned(),
+        None if caps.stdin_tty => {
+            return Err(AppError::Usage(
+                "no prompt: pass one (`athena exec \"...\"`) or pipe it in on stdin".into(),
+            ))
+        }
+        None => {
+            let mut buf = String::new();
+            std::io::stdin()
+                .lock()
+                .take(MAX_STDIN_PROMPT)
+                .read_to_string(&mut buf)
+                .map_err(|_| AppError::Usage("stdin is not valid UTF-8 text".into()))?;
+            buf
+        }
+    };
+    match text.trim() {
+        "" => Err(AppError::Usage("the prompt is empty".into())),
+        trimmed => Ok(trimmed.to_owned()),
+    }
+}
+
+/// https endpoints need a credential; loopback http (the only plain http config accepts) does not.
+pub(super) fn check_credential(
+    provider: &str,
+    base_url: &str,
+    has_key: bool,
+) -> Result<(), AppError> {
+    let requires_key = base_url.starts_with("https://");
+    if !has_key && requires_key {
+        return Err(credentials::missing_credential(provider));
+    }
+    Ok(())
+}
+
+/// Directories the file tools may never touch: ATHENA_HOME and the default `~/.athena`.
+pub(super) fn protected_dirs(paths: &AppPaths) -> Vec<PathBuf> {
+    let mut dirs = vec![paths.athena_home.clone()];
+    if let Some(home) = process_env("USERPROFILE").or_else(|| process_env("HOME")) {
+        dirs.push(PathBuf::from(home).join(".athena"));
+    }
+    dirs
+}
+
+/// The session to continue (`--resume`) or a fresh id, with its prior messages. The bool is
+/// true for a fresh id.
+pub(super) fn open_session(
+    resume: Option<&str>,
+    dir: &Path,
+) -> Result<(String, Vec<Value>, bool), AppError> {
+    match resume {
+        None => Ok((sessions::new_session_id(dir), Vec::new(), true)),
+        Some("latest") => {
+            let id = sessions::latest_session_id(dir)?
+                .ok_or_else(|| AppError::Config("no session to resume".into()))?;
+            let prior = sessions::load_session(dir, &id)?;
+            Ok((id, prior, false))
+        }
+        Some(id) => Ok((id.to_owned(), sessions::load_session(dir, id)?, false)),
+    }
+}
+
+/// Stdout carries model output in text mode, so the id goes to stderr there.
+fn announce_session(id: &str, json: bool, stdout: &mut dyn Write) -> Result<(), AppError> {
+    if json {
+        writeln!(
+            stdout,
+            "{}",
+            serde_json::json!({"type": "session", "id": id})
+        )?;
+    } else {
+        writeln!(std::io::stderr(), "session: {id}")?;
+    }
+    Ok(())
+}
+
+/// Everything a model request needs, resolved once; shared by `exec` and interactive mode.
+pub(super) struct Target {
+    pub config: Config,
+    pub model: ModelRef,
+    pub base_url: String,
+    pub key: Option<SecretString>,
+    pub paths: AppPaths,
+    pub cwd: PathBuf,
+}
+
+/// The key for one request: env, then the stored API key, then the OAuth session (refreshed when
+/// it is due, so a long run outlives the access token it started with).
+fn current_key(
+    provider: &str,
+    paths: &AppPaths,
+    agents: &provider::Agents,
+) -> Result<Option<SecretString>, AppError> {
+    let found = credentials::lookup_for_exec(provider, &process_env, paths)?;
+    let id = AuthProviderId::new(provider)?;
+    Ok(credentials::or_session(found, &id, paths, agents)?.map(|(_, key)| key))
+}
+
+pub(super) fn resolve_target(cli: &Cli, max_turns: Option<u32>) -> Result<Target, AppError> {
+    let cwd = std::env::current_dir()?;
+    let config = Config::load(cli, max_turns, &cwd)?;
+    let model = config.model.clone().ok_or_else(|| {
+        AppError::Config("no model: pass --model provider/model or set ATHENA_MODEL".into())
+    })?;
+    let base_url = provider::resolve_base_url(&model.provider, &config.providers)?;
+    let paths = AppPaths::from_lookup(&process_env, &cwd)?;
+    let agents = provider::Agents::new(config.timeout_secs);
+    // A selected subscription is reached through its CLI, so no key is looked up for it.
+    let id = AuthProviderId::new(&model.provider)?;
+    let subscribed = credentials::subscription::selected(&paths, &id)?.is_some();
+    let key = if subscribed {
+        None
+    } else {
+        current_key(&model.provider, &paths, &agents)?
+    };
+    check_credential(&model.provider, &base_url, key.is_some() || subscribed)?;
+    Ok(Target {
+        config,
+        model,
+        base_url,
+        key,
+        paths,
+        cwd,
+    })
+}
+
+pub fn run(
+    cli: &Cli,
+    prompt: Option<&str>,
+    json: bool,
+    max_turns: Option<u32>,
+    caps: TerminalCaps,
+) -> Result<(), AppError> {
+    let target = resolve_target(cli, max_turns)?;
+    scanner::use_vault_home(&target.paths.athena_home);
+    let prompt = read_prompt(prompt, caps)?;
+    let session = open_session(cli.resume.as_deref(), &target.paths.sessions_dir)?;
+    let cancel = CancelFlag::new();
+    cancel::install(&cancel);
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+    let seams = Seams::official((&target.cwd, &search_path), &cancel);
+    let mut stdout = std::io::stdout().lock();
+    run_prepared(&target, &prompt, json, session, (&mut stdout, &seams))
+}
+
+/// Everything `run` does once the target, prompt and session are known: the agent loop, then the
+/// transcript save. Output goes to `stdout`; a subscription turn runs through `seams`.
+pub(super) fn run_prepared(
+    target: &Target,
+    prompt: &str,
+    json: bool,
+    session: (String, Vec<Value>, bool),
+    (stdout, seams): (&mut dyn Write, &Seams),
+) -> Result<(), AppError> {
+    let (session_id, outcome) = run_agent(target, prompt, json, session, (stdout, seams))?;
+    // Progress is saved first, so a run that hit the turn limit keeps its completed turns.
+    sessions::save_session(&target.paths.sessions_dir, &session_id, &outcome.messages)?;
+    if outcome.exhausted {
+        return Err(AppError::ExhaustedTurns);
+    }
+    Ok(())
+}
+
+/// One chat request for the run, authorized through the run's broker.
+fn model_request(
+    broker: &mut CredentialBroker,
+    http: &provider::Agents,
+    target: &Target,
+    (seams, tool_schemas): (&Seams, &Value),
+    messages: &Value,
+    on_delta: &mut dyn FnMut(&str) -> Result<(), AppError>,
+) -> Result<provider::ChatTurn, AppError> {
+    let (model, cancel) = (&target.model, seams.cancel);
+    let subscription = auth_subscription::chat_turn(
+        &target.paths,
+        seams,
+        (&model.provider, &model.model),
+        messages,
+        on_delta,
+    )?;
+    if let Some(turn) = subscription {
+        return Ok(turn);
+    }
+    broker.sync(
+        &model.provider,
+        current_key(&model.provider, &target.paths, http)?.as_ref(),
+    );
+    let auth = broker.authorize_if_present(&model.provider, "chat")?;
+    let send = |relay: &mut dyn FnMut(&str) -> Result<(), AppError>| {
+        provider::stream_chat_with(
+            &http
+                .route(&model.provider, &target.base_url)?
+                .with_cancel(cancel),
+            auth.as_ref().map(|a| a.secret()),
+            &model.model,
+            messages,
+            Some(tool_schemas),
+            relay,
+        )
+    };
+    let id = (&*model.provider, &*target.base_url, target.key.as_ref());
+    scan::chat_recorded(&target.paths.athena_home, id, &model.model, on_delta, send)
+}
+
+/// Runs the agent loop for one prompt and returns the session id with the full transcript.
+fn run_agent(
+    target: &Target,
+    prompt: &str,
+    json: bool,
+    (session_id, prior, is_new): (String, Vec<Value>, bool),
+    (stdout, seams): (&mut dyn Write, &Seams),
+) -> Result<(String, agent::Outcome), AppError> {
+    let root = target.cwd.canonicalize()?;
+    let tool_schemas = tools::schemas();
+    let cancel = seams.cancel;
+    let stdin = std::io::stdin();
+    let (mut reader, mut stderr) = (stdin.lock(), std::io::stderr());
+    let protected = protected_dirs(&target.paths);
+    let mut ctx = ToolCtx {
+        root: &root,
+        mode: target.config.mode,
+        stdin_tty: std::io::stdin().is_terminal(),
+        reader: &mut reader,
+        prompt: &mut stderr,
+        shell_timeout: tools::SHELL_TIMEOUT,
+        cancel,
+        protected: &protected,
+    };
+    if is_new {
+        announce_session(&session_id, json, stdout)?;
+    }
+    let http = provider::Agents::new(target.config.timeout_secs);
+    // One broker for the whole run; every model request in the agent loop goes through it.
+    let mut broker = CredentialBroker::new();
+    broker.sync(&target.model.provider, target.key.as_ref());
+    let outcome = agent::run(
+        prior,
+        prompt,
+        target.config.max_turns,
+        json,
+        cancel,
+        stdout,
+        |messages, on_delta| {
+            let seams = (seams, &tool_schemas);
+            model_request(&mut broker, &http, target, seams, messages, on_delta)
+        },
+        |call| tools::execute(&mut ctx, call),
+    )?;
+    Ok((session_id, outcome))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_without_a_key_is_a_config_error_naming_the_provider() {
+        let err = check_credential("acme", "https://api.acme.test/v1", false).unwrap_err();
+        assert!(
+            matches!(&err, AppError::Config(m) if m.contains("`acme`")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn loopback_http_runs_without_a_key_and_https_with_a_key_passes() {
+        assert!(check_credential("ollama", "http://127.0.0.1:11434/v1", false).is_ok());
+        assert!(check_credential("acme", "https://api.acme.test/v1", true).is_ok());
+    }
+}
