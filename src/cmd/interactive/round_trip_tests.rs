@@ -41,6 +41,7 @@ fn boot(dir: &std::path::Path, input: &str) -> Said {
     let env = move |k: &str| (k == "ATHENA_HOME").then(|| home_str.clone());
     let cli = <Cli as clap::Parser>::try_parse_from(["athena"]).unwrap();
     let (config, paths): (Config, AppPaths) = load_startup(&cli, &env, dir).unwrap();
+    crate::auth::tests_policy::any_for_local_ids(&paths);
     let active = initial_model(config.model, &config.providers).unwrap();
     let http = provider::Agents::new(5);
     let (mut out, mut err) = (Vec::new(), Vec::new());

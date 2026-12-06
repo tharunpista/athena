@@ -2,7 +2,8 @@
 
 use std::io::Write;
 
-use crate::auth::AuthProviderId;
+use crate::auth::policy::{self, Refusal, Request, Route};
+use crate::auth::{AuthError, AuthProviderId};
 use crate::cancel::CancelFlag;
 use crate::catalog::scan;
 use crate::catalog::{ProbeConfig, Target};
@@ -12,12 +13,33 @@ use crate::credentials;
 use crate::error::AppError;
 use crate::provider;
 
+/// Whether the policy would route `name` to a credential. A refused credential counts, so the
+/// refusal is reported when the provider is queried; "nothing allowed" does not.
+fn has_credential(name: &str, env: Env, paths: &AppPaths) -> Result<bool, AppError> {
+    let id = AuthProviderId::new(name)?;
+    let request = Request {
+        provider: &id,
+        model: None,
+        requested: None,
+        generic_key: false,
+        session_key: None,
+    };
+    match policy::decide(paths, env, &request) {
+        Ok(decision) => Ok(matches!(decision.route, Route::Credential(_))),
+        Err(Refusal::Auth {
+            error: AuthError::NoAllowedCredential { .. },
+            ..
+        }) => Ok(false),
+        Err(Refusal::Auth { .. }) => Ok(true),
+        Err(Refusal::Other(err)) => Err(err),
+    }
+}
+
 /// Providers that are configured or have a credential.
 fn default_targets(config: &Config, env: Env, paths: &AppPaths) -> Result<Vec<String>, AppError> {
     let mut targets = Vec::new();
     for name in provider::known_providers(&config.providers) {
-        let wanted = config.providers.contains_key(&name)
-            || credentials::lookup(&name, env, paths)?.is_some();
+        let wanted = config.providers.contains_key(&name) || has_credential(&name, env, paths)?;
         if wanted {
             targets.push(name);
         }
@@ -44,15 +66,23 @@ fn select_targets(
     Ok(targets)
 }
 
-/// A connected local endpoint's token (none for an endpoint without authentication), else the
-/// provider's env or stored key.
-fn request_key(name: &str, paths: &AppPaths) -> Result<Option<SecretString>, AppError> {
-    if let Some(endpoint) = credentials::local::selected(paths, &AuthProviderId::new(name)?)? {
-        return Ok(endpoint
-            .token()
-            .map(|t| SecretString::new(String::clone(t))));
-    }
-    Ok(credentials::lookup(name, &process_env, paths)?.map(|(_, key)| key))
+/// The key the auth policy allows for `name`: a connected local endpoint's token (none for an
+/// endpoint without authentication), the provider's env or stored key, or an OAuth session,
+/// whichever the policy chose; a subscription has no key. Refused before any is read.
+fn request_key(
+    agent: &provider::Agents,
+    name: &str,
+    paths: &AppPaths,
+) -> Result<Option<SecretString>, AppError> {
+    let id = AuthProviderId::new(name)?;
+    let request = Request {
+        provider: &id,
+        model: None,
+        requested: None,
+        generic_key: false,
+        session_key: None,
+    };
+    Ok(policy::resolve(paths, &process_env, agent, &request)?.key)
 }
 
 fn list_one(
@@ -62,7 +92,7 @@ fn list_one(
     name: &str,
 ) -> Result<Vec<String>, AppError> {
     let base_url = provider::resolve_base_url(name, &config.providers)?;
-    let key = request_key(name, paths)?;
+    let key = request_key(agent, name, paths)?;
     // No key means no request: https providers fail here, local http ones go unauthenticated.
     super::exec::check_credential(name, &base_url, key.is_some())?;
     provider::list_models_with(&agent.route(name, &base_url)?, key.as_ref())
@@ -76,7 +106,7 @@ fn refresh_one(
     name: &str,
 ) -> Result<String, AppError> {
     let base_url = provider::resolve_base_url(name, &config.providers)?;
-    let key = request_key(name, paths)?;
+    let key = request_key(agent, name, paths)?;
     super::exec::check_credential(name, &base_url, key.is_some())?;
     let target = Target {
         provider: name.to_owned(),
@@ -279,10 +309,11 @@ base_url = \"{}\"
         let url = "http://127.0.0.1:9/v1";
         let bearer = endpoint("vllm", record(url, LocalAuthMode::BearerToken, false), true);
         local::save(&paths, &bearer).unwrap();
-        let key = request_key("vllm", &paths).unwrap().unwrap();
+        let agent = provider::Agents::new(5);
+        let key = request_key(&agent, "vllm", &paths).unwrap().unwrap();
         assert_eq!(key.expose(), TOKEN);
         let open = endpoint("vllm", record(url, LocalAuthMode::None, false), false);
         local::save(&paths, &open).unwrap();
-        assert!(request_key("vllm", &paths).unwrap().is_none());
+        assert!(request_key(&agent, "vllm", &paths).unwrap().is_none());
     }
 }

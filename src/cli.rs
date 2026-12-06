@@ -150,6 +150,31 @@ pub enum AuthCommand {
         #[command(subcommand)]
         action: LocalCommand,
     },
+    /// Which credential types may serve a provider (never falls back outside the policy).
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Show the policy of one provider (or `*`, the global default), or every stored policy.
+    Show { provider: Option<String> },
+    /// Set the policy: any_configured, api_key_only, oauth_only, subscription_cli_only,
+    /// local_only or preferred (with --allow). Use `*` as the provider for the global default.
+    Set {
+        provider: String,
+        /// Taken as text so a bad value is reported by fixed text, never echoed. (Not named
+        /// `mode`: that id belongs to the global `--mode` flag.)
+        #[arg(value_name = "MODE")]
+        policy_mode: String,
+        /// Methods the preferred mode may use, in order: api_key, oauth, subscription, local.
+        #[arg(long, value_name = "METHODS")]
+        allow: Option<String>,
+    },
+    /// Remove the stored policy, restoring the default.
+    Reset { provider: String },
 }
 
 #[derive(Debug, Subcommand)]

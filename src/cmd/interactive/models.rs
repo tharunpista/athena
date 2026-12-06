@@ -3,15 +3,16 @@
 
 use std::io::{BufRead, Write};
 
-use super::connect::{ask, env_source, resolve_key};
+use super::connect::{ask, env_source, resolve};
 use super::{ActiveModel, Connect};
-use crate::auth::{AuthProviderId, AuthStatus};
+use crate::auth::policy::{self, Request, Route};
+use crate::auth::{AuthProviderId, AuthType};
 use crate::cancel::CancelFlag;
 use crate::catalog::cache::{cache_path, Cache, Lookup};
 use crate::catalog::scan::{self, entry_code, tags};
 use crate::catalog::{Cap, ModelEntry, ProbeConfig, State, Target, Verdict};
 use crate::cli::parse_model;
-use crate::config::{save_default_model, SecretString};
+use crate::config::save_default_model;
 use crate::credentials;
 use crate::error::AppError;
 use crate::provider;
@@ -22,7 +23,7 @@ const NO_PROVIDERS: &str = "no providers connected — run /connect first";
 
 /// Validates `raw`, saves it as the default model and makes it active. Bad input, or a provider
 /// that needs a credential and has no usable one (missing, revoked, expired), changes nothing.
-fn activate(
+pub(super) fn activate(
     c: &Connect,
     raw: &str,
     active: &mut Option<ActiveModel>,
@@ -36,20 +37,20 @@ fn activate(
         Ok(url) => url,
         Err(e) => return Ok(writeln!(err, "athena: {e}")?),
     };
-    // A subscription runs through the vendor CLI: there is no key to find or to demand.
-    let id = AuthProviderId::new(&parsed.provider)?;
-    let subscribed = credentials::subscription::selected(c.paths, &id)?.is_some();
-    match resolve_key(c, &parsed.provider) {
-        _ if subscribed => {}
-        Ok(Some(_)) => {}
-        Ok(None) if needs_key(&base_url) => {
+    // The policy decides first; a subscription runs through the vendor CLI and has no key.
+    match resolve(c, &parsed.provider, Some(&parsed.model)) {
+        Ok(r)
+            if r.key.is_none()
+                && r.route != Route::Credential(AuthType::CliSubscription)
+                && needs_key(&base_url) =>
+        {
             let name = &parsed.provider;
             return Ok(writeln!(
                 err,
                 "no usable credential for provider `{name}`: run /connect"
             )?);
         }
-        Ok(None) => {}
+        Ok(_) => {}
         Err(e) => return Ok(writeln!(err, "athena: {e}")?),
     }
     save_default_model(&c.paths.config_file, &parsed)?;
@@ -75,27 +76,9 @@ fn is_connected(c: &Connect, stored: &credentials::Store, name: &str) -> bool {
         || env_source(c, name).is_some()
 }
 
-fn key_for(c: &Connect, stored: &credentials::Store, name: &str) -> Option<SecretString> {
-    c.session_keys
-        .get(name)
-        .map(|k| SecretString::new(k.expose().to_owned()))
-        .or_else(|| env_source(c, name).and_then(|var| (c.env)(&var).map(SecretString::new)))
-        .or_else(|| {
-            stored
-                .get(name)
-                .map(|k| SecretString::new(String::clone(k)))
-        })
-}
-
-/// The OAuth session's access token for `name`, refreshed when due, when no key was found.
-fn session_key(c: &Connect, name: &str) -> Result<Option<SecretString>, AppError> {
-    let id = AuthProviderId::new(name)?;
-    Ok(credentials::or_session(None, &id, c.paths, c.http)?.map(|(_, key)| key))
-}
-
 /// One target per connected provider. The vault is read once; a provider that cannot be reached
 /// without a credential is reported by code and skipped.
-fn targets(c: &Connect, err: &mut dyn Write) -> Result<Vec<Target>, AppError> {
+pub(super) fn targets(c: &Connect, err: &mut dyn Write) -> Result<Vec<Target>, AppError> {
     credentials::note_generic_key_ignored(c.env, err);
     let stored = match credentials::load_credentials(c.paths) {
         Ok(stored) => stored,
@@ -113,16 +96,18 @@ fn targets(c: &Connect, err: &mut dyn Write) -> Result<Vec<Target>, AppError> {
                 continue;
             }
         };
-        let key = match key_for(c, &stored, &name) {
-            Some(key) => Some(key),
-            None => match session_key(c, &name) {
-                Ok(key) => key,
-                Err(e) => {
-                    writeln!(err, "{name}: {e}")?;
-                    continue;
-                }
-            },
+        let resolved = match resolve(c, &name, None) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                writeln!(err, "{name}: {e}")?;
+                continue;
+            }
         };
+        // A subscription is listed by `list_subscriptions`, not probed over HTTP.
+        if resolved.route == Route::Credential(AuthType::CliSubscription) {
+            continue;
+        }
+        let key = resolved.key;
         if key.is_none() && needs_key(&base_url) {
             writeln!(err, "{name}: NoCredential")?;
             continue;
@@ -224,7 +209,6 @@ fn list_verified(
 /// Each active subscription with the models its CLI is expected to serve. Nothing is claimed to
 /// work: only a finished CLI turn shows that. Returns whether any was listed.
 fn list_subscriptions(c: &Connect, out: &mut dyn Write) -> Result<bool, AppError> {
-    let now = credentials::unix_now()?;
     let mut any = false;
     let mut providers: Vec<AuthProviderId> = credentials::subscription::list_entitlements(c.paths)?
         .into_iter()
@@ -232,9 +216,18 @@ fn list_subscriptions(c: &Connect, out: &mut dyn Write) -> Result<bool, AppError
         .collect();
     providers.dedup();
     for provider in providers {
-        let chosen = credentials::subscription::selected(c.paths, &provider)?;
-        let Some((_, ent)) = chosen.filter(|(_, e)| e.status_at(now) == AuthStatus::Unverified)
-        else {
+        // Shown only when the policy would route this provider to its subscription.
+        let request = Request {
+            provider: &provider,
+            model: None,
+            requested: Some(AuthType::CliSubscription),
+            generic_key: false,
+            session_key: None,
+        };
+        if policy::decide(c.paths, c.env, &request).is_err() {
+            continue;
+        }
+        let Some((_, ent)) = credentials::subscription::selected(c.paths, &provider)? else {
             continue;
         };
         writeln!(out, "{provider} (subscription)")?;
@@ -374,6 +367,7 @@ pub(super) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SecretString;
 
     fn entry(state: State, verdict: Option<Verdict>, latency_ms: Option<u64>) -> ModelEntry {
         ModelEntry {
@@ -446,6 +440,7 @@ mod tests {
             config_file: dir.join("config.toml"),
             sessions_dir: dir.clone(),
         };
+        crate::auth::tests_policy::any_for_local_ids(&paths);
         (Home(dir), paths)
     }
 
@@ -494,7 +489,10 @@ mod tests {
         let (_home, paths) = setup("missing");
         let (active, err, saved) = choose(&paths, "openai/gpt-4o");
         assert_eq!(active.map(|a| a.model).as_deref(), Some("before"));
-        assert!(err.contains("openai") && err.contains("/connect"), "{err}");
+        assert!(
+            err.contains("openai") && err.contains("athena auth login openai"),
+            "{err}"
+        );
         assert!(!saved);
         credentials::save_credential(&paths, "openai", &SecretString::new(KEY.into())).unwrap();
         let (active, err, saved) = choose(&paths, "openai/gpt-4o");

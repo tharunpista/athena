@@ -47,6 +47,7 @@ impl Sandbox {
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("ATHENA_HOME", &home)
+            .env("ATHENA_VAULT_PASSPHRASE", "pass-test-0001")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -172,6 +173,7 @@ impl Sandbox {
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("ATHENA_HOME", &home)
+            .env("ATHENA_VAULT_PASSPHRASE", "pass-test-0001")
             .env("OLLAMA_API_KEY", API_KEY)
             .env_remove("ATHENA_API_KEY")
             .env_remove("ATHENA_MODEL")
@@ -229,6 +231,11 @@ fn modified(sb: &Sandbox, id: &str) -> u64 {
 fn exec_saves_a_secret_free_two_message_session_and_lists_it() {
     let (port, server) = mock_server(vec![text_response("hello")]);
     let sb = Sandbox::new("save", port);
+    // The env key is for a local-runtime id, which is local-only by default: allow it explicitly.
+    assert!(sb
+        .run(&["auth", "policy", "set", "ollama", "any_configured"])
+        .status
+        .success());
     let out = sb.run_with_key(&["--model", "ollama/m", "exec", "hi"]);
     server.join().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
@@ -238,7 +245,9 @@ fn exec_saves_a_secret_free_two_message_session_and_lists_it() {
         "stdout carries only model text"
     );
     let id = session_id(&out);
-    sb.assert_only(&[&session_rel(&id)]);
+    // `policy set` is the only thing that created the (encrypted) vault and its lock.
+    let vault = ["../home/credentials.vault", "../home/credentials.lock"];
+    sb.assert_only(&[&session_rel(&id), vault[0], vault[1]]);
     assert!(
         !sb.ws().join(".athena").exists(),
         "nothing may be written into the project"

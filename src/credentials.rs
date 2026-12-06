@@ -8,19 +8,15 @@ use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use crate::auth::oauth::{session_bearer, Ctx};
-use crate::auth::subscription::AuthCapabilities;
-use crate::auth::{validate_api_key, AccountId, AuthError, AuthProviderId, AuthStatus};
-use crate::cancel::CancelFlag;
-use crate::catalog::scan;
+use crate::auth::{validate_api_key, AccountId, AuthError, AuthProviderId};
 use crate::config::{AppPaths, Env, SecretString};
 use crate::error::AppError;
-use crate::provider::Agents;
 use crate::vault::{self, Envelope, KekSource, Lock, Plaintext, VaultError};
 
 mod accounts;
 pub mod local;
 pub mod oauth;
+pub mod policy;
 pub mod subscription;
 pub use accounts::{
     account_secret, delete_account, list_accounts, register_account, revoke_credential,
@@ -83,6 +79,9 @@ pub fn note_generic_key_ignored(env: Env, err: &mut dyn std::io::Write) {
 
 /// The provider's own env variable, then the stored credential. `ATHENA_API_KEY` is never read, so
 /// one key can never be offered to several providers. The vault is read only when no variable matched.
+/// Production reads a key only after the auth policy chose it (`auth::policy::resolve`); this is
+/// the baseline lookup the tests compare against.
+#[cfg(test)]
 pub fn lookup(
     provider: &str,
     env: Env,
@@ -111,6 +110,9 @@ pub fn lookup_for(
 /// endpoint comes first and is final: its token for a bearer endpoint, nothing (so no header) for
 /// one without authentication, whatever else is set.
 /// (Refresh cannot be cancelled with Ctrl+C here; the agents' HTTP timeout bounds it.)
+/// This is the precedence `AnyConfigured` reproduces; production now goes through
+/// `auth::policy::resolve`, so only the baseline tests call it.
+#[cfg(test)]
 pub fn or_session(
     found: Option<(AuthSource, SecretString)>,
     provider: &AuthProviderId,
@@ -142,6 +144,7 @@ pub fn or_session(
     Ok(session_bearer(&ctx, provider)?.map(|key| (AuthSource::Stored, key)))
 }
 
+#[cfg(test)]
 /// `Unverified` for a found key (nothing has been checked against the provider yet);
 /// `MissingCredential` when none was found.
 pub fn auth_status(found: Option<&(AuthSource, SecretString)>) -> Result<AuthStatus, AuthError> {
@@ -218,6 +221,22 @@ pub fn load_credentials(paths: &AppPaths) -> Result<Store, AppError> {
         &load_all(paths)?,
         accounts::unix_now()?,
     ))
+}
+
+/// One decrypted read of the vault, shared by every metadata lookup of one policy decision, so a
+/// decision costs one read however many credential types it inspects.
+pub fn snapshot(paths: &AppPaths) -> Result<Store, AppError> {
+    load_all(paths)
+}
+
+/// Whether the selected account in `map` holds an API key, and whether it is usable at `now`; the
+/// key itself is not read out.
+pub fn api_key_status(
+    map: &Store,
+    provider: &AuthProviderId,
+    now: u64,
+) -> Option<Result<(), AuthError>> {
+    accounts::key_status(map, provider, now)
 }
 
 pub fn load_credential(paths: &AppPaths, provider: &str) -> Result<Option<SecretString>, AppError> {
@@ -390,6 +409,16 @@ fn wipe_then(path: &Path, remove: impl FnOnce(&Path) -> io::Result<()>) -> io::R
     remove(path)?;
     wiped
 }
+
+#[cfg(test)]
+use {
+    crate::auth::oauth::{session_bearer, Ctx},
+    crate::auth::subscription::AuthCapabilities,
+    crate::auth::AuthStatus,
+    crate::cancel::CancelFlag,
+    crate::catalog::scan,
+    crate::provider::Agents,
+};
 
 #[cfg(test)]
 mod tests;

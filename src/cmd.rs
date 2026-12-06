@@ -3,6 +3,7 @@
 mod auth;
 mod auth_local;
 mod auth_oauth;
+mod auth_policy;
 mod auth_subscription;
 mod doctor;
 mod exec;
@@ -12,6 +13,8 @@ mod scan_staged;
 mod sessions;
 #[cfg(test)]
 mod tests_auth_local;
+#[cfg(test)]
+mod tests_auth_policy;
 #[cfg(test)]
 mod tests_auth_subscription;
 #[cfg(test)]

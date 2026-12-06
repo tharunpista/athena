@@ -47,6 +47,17 @@ pub enum AuthError {
     UnsupportedOperation,
     /// The requested model is outside what the subscription entitles.
     UnsupportedEntitlement,
+    /// A credential of this type exists, but the provider's auth policy does not allow it.
+    PolicyDenied {
+        provider: AuthProviderId,
+        mode: &'static str,
+        method: AuthType,
+    },
+    /// The policy allows no method for which a credential exists.
+    NoAllowedCredential {
+        provider: AuthProviderId,
+        mode: &'static str,
+    },
 }
 
 impl fmt::Display for AuthError {
@@ -81,11 +92,39 @@ impl fmt::Display for AuthError {
             Self::UnsupportedEntitlement => {
                 f.write_str("model is not entitled by this subscription")
             }
+            Self::PolicyDenied {
+                provider,
+                mode,
+                method,
+            } => write!(
+                f,
+                "auth policy `{mode}` for `{provider}` does not allow {} credentials: run `athena auth policy set {provider} <mode>` or `athena auth policy show {provider}`",
+                method.as_str()
+            ),
+            Self::NoAllowedCredential { provider, mode } => write!(
+                f,
+                "no credential allowed by auth policy `{mode}` for `{provider}`: {}",
+                connect_hint(provider, mode)
+            ),
         }
     }
 }
 
 impl std::error::Error for AuthError {}
+
+/// The fixed command that connects a credential the policy mode allows. Names no secret or path.
+pub fn connect_hint(provider: &AuthProviderId, mode: &str) -> String {
+    match mode {
+        "oauth_only" => format!("run `athena auth oauth login {provider} <account> ...`"),
+        "subscription_cli_only" => {
+            format!("run `athena auth subscription connect {provider} <account>`")
+        }
+        "local_only" => format!("run `athena auth local connect {provider}`"),
+        _ => format!(
+            "run `athena auth login {provider}` or `athena auth policy set {provider} <mode>`"
+        ),
+    }
+}
 
 /// Length and character-class check shared by all identifier types.
 fn check_text(s: &str, max: usize, allowed: fn(char) -> bool) -> Result<(), (usize, &'static str)> {
@@ -102,7 +141,7 @@ fn check_text(s: &str, max: usize, allowed: fn(char) -> bool) -> Result<(), (usi
 }
 
 /// Protocol family of a credential.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AuthType {
     #[serde(rename = "api_key")]
     ApiKey,

@@ -7,12 +7,13 @@ use serde_json::Value;
 
 use super::auth_subscription::{self, Seams};
 use crate::agent;
-use crate::auth::AuthProviderId;
+use crate::auth::policy::{self, Request, Resolved, Route};
+use crate::auth::{AuthProviderId, AuthType};
 use crate::broker::CredentialBroker;
 use crate::cancel::{self, CancelFlag};
 use crate::catalog::scan;
 use crate::cli::{Cli, ModelRef, TerminalCaps};
-use crate::config::{process_env, AppPaths, Config, SecretString};
+use crate::config::{process_env, AppPaths, Config, Env, SecretString};
 use crate::credentials;
 use crate::error::AppError;
 use crate::provider;
@@ -112,16 +113,23 @@ pub(super) struct Target {
     pub cwd: PathBuf,
 }
 
-/// The key for one request: env, then the stored API key, then the OAuth session (refreshed when
-/// it is due, so a long run outlives the access token it started with).
-fn current_key(
-    provider: &str,
-    paths: &AppPaths,
+/// The route and key for one request, after the auth policy allowed it. The OAuth session is
+/// refreshed only when it is the chosen method, so a long run outlives the access token it
+/// started with. `exec -m provider/model` is the one path that may use `ATHENA_API_KEY`.
+pub(super) fn credential_for(
+    (provider, model): (&str, &str),
+    (paths, env): (&AppPaths, Env),
     agents: &provider::Agents,
-) -> Result<Option<SecretString>, AppError> {
-    let found = credentials::lookup_for_exec(provider, &process_env, paths)?;
+) -> Result<Resolved, AppError> {
     let id = AuthProviderId::new(provider)?;
-    Ok(credentials::or_session(found, &id, paths, agents)?.map(|(_, key)| key))
+    let request = Request {
+        provider: &id,
+        model: Some(model),
+        requested: None,
+        generic_key: true,
+        session_key: None,
+    };
+    policy::resolve(paths, env, agents, &request)
 }
 
 pub(super) fn resolve_target(cli: &Cli, max_turns: Option<u32>) -> Result<Target, AppError> {
@@ -134,14 +142,10 @@ pub(super) fn resolve_target(cli: &Cli, max_turns: Option<u32>) -> Result<Target
     })?;
     let base_url = provider::resolve_base_url(&model.provider, &config.providers)?;
     let agents = provider::Agents::new(config.timeout_secs);
-    // A selected subscription is reached through its CLI, so no key is looked up for it.
-    let id = AuthProviderId::new(&model.provider)?;
-    let subscribed = credentials::subscription::selected(&paths, &id)?.is_some();
-    let key = if subscribed {
-        None
-    } else {
-        current_key(&model.provider, &paths, &agents)?
-    };
+    // The policy decides before any credential is read; a subscription has no key at all.
+    let ids = (&*model.provider, &*model.model);
+    let Resolved { route, key } = credential_for(ids, (&paths, &process_env), &agents)?;
+    let subscribed = route == Route::Credential(AuthType::CliSubscription);
     check_credential(&model.provider, &base_url, key.is_some() || subscribed)?;
     Ok(Target {
         config,
@@ -200,20 +204,18 @@ fn model_request(
     on_delta: &mut dyn FnMut(&str) -> Result<(), AppError>,
 ) -> Result<provider::ChatTurn, AppError> {
     let (model, cancel) = (&target.model, seams.cancel);
-    let subscription = auth_subscription::chat_turn(
-        &target.paths,
-        seams,
-        (&model.provider, &model.model),
-        messages,
-        on_delta,
-    )?;
-    if let Some(turn) = subscription {
-        return Ok(turn);
+    let ids = (&*model.provider, &*model.model);
+    let resolved = credential_for(ids, (&target.paths, &process_env), http)?;
+    if resolved.route == Route::Credential(AuthType::CliSubscription) {
+        let turn = auth_subscription::chat_turn(&target.paths, seams, ids, messages, on_delta)?;
+        return turn.ok_or_else(|| {
+            AppError::Config(format!(
+                "no subscription is connected for `{}`: run `athena auth subscription connect {} <account>`",
+                model.provider, model.provider
+            ))
+        });
     }
-    broker.sync(
-        &model.provider,
-        current_key(&model.provider, &target.paths, http)?.as_ref(),
-    );
+    broker.sync(&model.provider, resolved.key.as_ref());
     let auth = broker.authorize_if_present(&model.provider, "chat")?;
     let send = |relay: &mut dyn FnMut(&str) -> Result<(), AppError>| {
         provider::stream_chat_with(

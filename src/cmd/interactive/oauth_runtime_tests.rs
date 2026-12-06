@@ -138,6 +138,7 @@ fn setup(tag: &str, chat: &Mock, device: Option<&Idp>) -> (Temp, AppPaths) {
     );
     std::fs::write(dir.join("home").join("config.toml"), config).unwrap();
     let paths = paths_in(&dir);
+    crate::auth::tests_policy::any_for_local_ids(&paths);
     (Temp(dir), paths)
 }
 

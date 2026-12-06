@@ -91,8 +91,15 @@ pub fn selected(
     paths: &AppPaths,
     provider: &AuthProviderId,
 ) -> Result<Option<LocalEndpoint>, AppError> {
-    let map = load_all(paths)?;
-    endpoint_in(&map, provider, &selected_account(&map, provider))
+    selected_in(&load_all(paths)?, provider)
+}
+
+/// As `selected`, over a vault map already read.
+pub fn selected_in(
+    map: &Store,
+    provider: &AuthProviderId,
+) -> Result<Option<LocalEndpoint>, AppError> {
+    endpoint_in(map, provider, &selected_account(map, provider))
 }
 
 fn split(name: &str) -> Option<(AuthProviderId, AccountId)> {

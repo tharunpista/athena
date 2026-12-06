@@ -139,6 +139,13 @@ fn login_status_models_logout_round_trip() {
     let config = format!("[providers.ollama]\nbase_url = \"http://127.0.0.1:{port}/v1\"\n");
     let sb = Sandbox::new("roundtrip", &config);
 
+    // A local-runtime id is local-only by default; this test uses it with a key, so allow that.
+    let allow = sb.run(
+        &["auth", "policy", "set", "ollama", "any_configured"],
+        b"",
+        &[],
+    );
+    assert_eq!(allow.status.code(), Some(0), "{}", text(&allow.stderr));
     let login = sb.run(
         &["auth", "login", "ollama"],
         format!("{KEY}\n").as_bytes(),

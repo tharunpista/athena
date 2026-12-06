@@ -377,6 +377,18 @@ pub(super) fn resolve_selected(
     Ok(Some(SecretString::new(String::clone(secret))))
 }
 
+/// The selected account's key standing without reading the key: `None` when there is none, `Ok`
+/// when it is usable, the revoked, expired or corrupt error otherwise.
+pub(super) fn key_status(
+    map: &Store,
+    provider: &AuthProviderId,
+    now: u64,
+) -> Option<Result<(), AuthError>> {
+    let account = selected_account(map, provider);
+    map.contains_key(&secret_key(provider, &account))
+        .then(|| check_usable(map, &meta_key(provider, &account), now))
+}
+
 /// The usable key per provider, as `resolve_selected` answers for it; see `load_credentials`.
 pub(super) fn effective_keys(map: &Store, now: u64) -> Store {
     let providers: BTreeSet<&str> = map

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AuthError, AuthProviderId, AuthStatus};
 use crate::cancel::CancelFlag;
+#[cfg(test)]
 use crate::config::SecretString;
 use crate::error::AppError;
 use crate::scanner;
@@ -46,6 +47,7 @@ impl AuthCapabilities {
     };
 
     /// A subscription has no raw key or bearer token to give, whoever asks.
+    #[cfg(test)]
     pub fn extract_secret(&self) -> Result<SecretString, AuthError> {
         Err(AuthError::UnsupportedOperation)
     }

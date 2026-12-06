@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 
-use crate::auth::{AccountId, AuthProviderId};
+use crate::auth::policy::{self, Decision, Refusal, Request, Route};
+use crate::auth::{AccountId, AuthError, AuthProviderId, AuthType};
 use crate::catalog::scan;
 use crate::cli::{AuthCommand, Cli, TerminalCaps};
 use crate::config::{process_env, AppPaths, Config, Env, ProviderEntry, SecretString};
-use crate::credentials::{self, AuthSource};
+use crate::credentials;
 use crate::error::AppError;
 use crate::provider;
 use crate::scanner::FingerprintKey;
@@ -71,12 +72,14 @@ fn dispatch(
         AuthCommand::Local { action } => {
             super::auth_local::run(action, paths, caps, (env, stdin), out)?
         }
+        AuthCommand::Policy { action } => super::auth_policy::run(action, paths, out)?,
         account_action => run_account(account_action, paths, caps, (env, stdin), out)?,
     }
     Ok(())
 }
 
-/// One line per known provider: where its usable credential comes from, or why it has none.
+/// One line per known provider: where its usable credential comes from, or why it has none, and
+/// an indented line with the policy mode and the credential types it left unused (names only).
 fn run_status(
     providers: &BTreeMap<String, ProviderEntry>,
     paths: &AppPaths,
@@ -84,36 +87,72 @@ fn run_status(
     out: &mut impl Write,
 ) -> Result<(), AppError> {
     for name in provider::known_providers(providers) {
-        let source = match active_source(&name, env, paths) {
-            Ok(label) => label,
-            Err(AppError::Config(reason)) => format!("unavailable ({reason})"),
-            Err(other) => return Err(other),
-        };
+        let (source, note) = active_source(&name, env, paths)?;
         writeln!(out, "{name}: {source}")?;
+        writeln!(out, "  {note}")?;
     }
     Ok(())
 }
 
-/// The source a request would use. A selected subscription outranks every key (as in exec and
-/// interactive mode); an env variable it shadows is named, never its value.
-fn active_source(name: &str, env: Env, paths: &AppPaths) -> Result<String, AppError> {
+/// The source a request would use, from the one policy decision every path makes, and the policy
+/// note. A selected subscription outranks every key (as in exec and interactive mode); an env
+/// variable it shadows is named, never its value.
+pub(super) fn active_source(
+    name: &str,
+    env: Env,
+    paths: &AppPaths,
+) -> Result<(String, String), AppError> {
     let id = AuthProviderId::new(name)?;
-    if credentials::subscription::selected(paths, &id)?.is_some() {
-        return Ok(match credentials::env_var_for(name, env) {
-            Some(var) => format!("subscription (shadows env: {var})"),
-            None => "subscription".to_owned(),
-        });
+    let request = Request {
+        provider: &id,
+        model: None,
+        requested: None,
+        generic_key: false,
+        session_key: None,
+    };
+    match policy::decide(paths, env, &request) {
+        Ok(decision) => {
+            let label = describe_route(&decision, credentials::env_var_for(name, env));
+            let ignored: Vec<&str> = decision.ignored.iter().map(|m| m.as_str()).collect();
+            let mut note = format!("policy: {}", decision.mode.describe());
+            if !ignored.is_empty() {
+                note.push_str(&format!("; not used: {}", ignored.join(", ")));
+            }
+            Ok((label, note))
+        }
+        Err(Refusal::Auth {
+            error: AuthError::NoAllowedCredential { mode, .. },
+            ..
+        }) => Ok(("none".to_owned(), format!("policy: {mode}"))),
+        Err(Refusal::Auth {
+            error,
+            mode,
+            provider,
+        }) => Ok((
+            format!("unavailable ({error})"),
+            format!("policy: {mode}; {}", policy::remedy(&provider)),
+        )),
+        Err(Refusal::Other(AppError::Config(reason))) => Ok((
+            format!("unavailable ({reason})"),
+            "policy: unknown".to_owned(),
+        )),
+        Err(Refusal::Other(other)) => Err(other),
     }
-    Ok(describe_source(
-        credentials::lookup(name, env, paths)?.as_ref(),
-    ))
 }
 
-fn describe_source(found: Option<&(AuthSource, SecretString)>) -> String {
-    match (credentials::auth_status(found), found) {
-        (Ok(_), Some((AuthSource::Env(var), _))) => format!("env: {var}"),
-        (Ok(_), Some((AuthSource::Stored, _))) => "stored".to_owned(),
-        _ => "none".to_owned(),
+fn describe_route(decision: &Decision, env_var: Option<String>) -> String {
+    match decision.route {
+        Route::Credential(AuthType::ApiKey) => match &decision.env_var {
+            Some(var) => format!("env: {var}"),
+            None => "stored".to_owned(),
+        },
+        Route::Credential(AuthType::OAuth2) => "oauth".to_owned(),
+        Route::Credential(AuthType::LocalEndpoint) => "local endpoint".to_owned(),
+        Route::Credential(AuthType::CliSubscription) => match env_var {
+            Some(var) => format!("subscription (shadows env: {var})"),
+            None => "subscription".to_owned(),
+        },
+        Route::Unauthenticated => "none (no credential needed)".to_owned(),
     }
 }
 
@@ -201,7 +240,8 @@ fn run_key_account(
         | AuthCommand::Remove { .. }
         | AuthCommand::Oauth { .. }
         | AuthCommand::Subscription { .. }
-        | AuthCommand::Local { .. } => return Ok(()),
+        | AuthCommand::Local { .. }
+        | AuthCommand::Policy { .. } => return Ok(()),
     };
     let (p, a) = ids(provider, account)?;
     let key = read_key(from_env.as_deref(), env, caps.stdin_tty, stdin)?;
@@ -276,7 +316,8 @@ fn run_manage_account(
         | AuthCommand::Rotate { .. }
         | AuthCommand::Oauth { .. }
         | AuthCommand::Subscription { .. }
-        | AuthCommand::Local { .. } => {}
+        | AuthCommand::Local { .. }
+        | AuthCommand::Policy { .. } => {}
     }
     Ok(())
 }
@@ -973,6 +1014,60 @@ mod tests {
             "{bare}"
         );
         assert!(bare.contains("groq: none"), "{bare}");
+    }
+
+    #[test]
+    fn status_shows_the_active_method_the_policy_and_blocked_types_never_a_secret() {
+        use crate::auth::policy::AuthMode;
+        const SECRET: &str = "CHUNK11-SECRET-0001";
+        let home = Home::new("status-policy");
+        let paths = home.paths();
+        let provider = AuthProviderId::new("openai").unwrap();
+        let ent = crate::auth::tests_subscription::entitlement();
+        let ids = (&provider, &AccountId::default());
+        credentials::subscription::save_entitlement(&paths, ids, &ent).unwrap();
+        let secret_env = |var: &str| (var == "OPENAI_API_KEY").then(|| SECRET.to_owned());
+        let status = |paths: &AppPaths| {
+            let mut out = Vec::new();
+            run_status(&BTreeMap::new(), paths, &secret_env, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let set = |mode: &AuthMode| credentials::policy::set(&paths, "openai", mode).unwrap();
+        set(&AuthMode::ApiKeyOnly);
+        let shown = status(&paths);
+        let want =
+            "openai: env: OPENAI_API_KEY\n  policy: api_key_only; not used: cli_subscription\n";
+        assert!(shown.contains(want), "{shown}");
+        // A stored credential the policy does not allow is named, never used.
+        set(&AuthMode::OAuthOnly);
+        let shown = status(&paths);
+        assert!(
+            shown.contains("openai: unavailable (auth policy `oauth_only`"),
+            "{shown}"
+        );
+        assert!(shown.contains("cli_subscription"), "{shown}");
+        set(&AuthMode::AnyConfigured);
+        let shown = status(&paths);
+        assert!(
+            shown.contains("openai: subscription (shadows env: OPENAI_API_KEY)"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("policy: any_configured; not used: api_key"),
+            "{shown}"
+        );
+        credentials::subscription::revoke_entitlement(&paths, &provider, &AccountId::default())
+            .unwrap();
+        let shown = status(&paths);
+        assert!(
+            shown.contains("openai: unavailable (credential is revoked)"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("athena auth subscription connect openai"),
+            "{shown}"
+        );
+        assert!(!shown.contains(SECRET), "{shown}");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 pub mod local;
 pub mod oauth;
+pub mod policy;
 pub mod subscription;
 mod types;
 
@@ -22,7 +23,9 @@ impl From<AuthError> for crate::error::AppError {
             | AuthError::AccountNotFound
             | AuthError::AccountExists
             | AuthError::DuplicateCredential { .. } => Self::Usage(err.to_string()),
-            AuthError::Revoked
+            AuthError::PolicyDenied { .. }
+            | AuthError::NoAllowedCredential { .. }
+            | AuthError::Revoked
             | AuthError::Expired
             | AuthError::CorruptMetadata
             | AuthError::UnsupportedOperation
@@ -38,5 +41,7 @@ impl From<AuthError> for crate::error::AppError {
 mod tests;
 #[cfg(test)]
 pub(crate) mod tests_local;
+#[cfg(test)]
+pub(crate) mod tests_policy;
 #[cfg(test)]
 pub(crate) mod tests_subscription;

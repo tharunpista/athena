@@ -7,6 +7,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use zeroize::Zeroizing;
 
 use super::{verify, ActiveModel};
+use crate::auth::policy::{self, Request, Resolved};
 use crate::auth::subscription::CliAdapter;
 use crate::auth::AuthProviderId;
 use crate::cancel::CancelFlag;
@@ -190,17 +191,22 @@ fn optional_url(
     }
 }
 
-/// The key for `provider` right now: in-session, then env, then stored.
-pub(in crate::cmd) fn resolve_key(
+/// The route and key for `provider` right now, after the auth policy has allowed it: the one
+/// decision every path shares, then the chosen method's secret and nothing else.
+pub(in crate::cmd) fn resolve(
     c: &Connect,
     provider: &str,
-) -> Result<Option<SecretString>, AppError> {
-    if let Some(key) = c.session_keys.get(provider) {
-        return Ok(Some(SecretString::new(key.expose().to_owned())));
-    }
-    let found = credentials::lookup(provider, c.env, c.paths)?;
+    model: Option<&str>,
+) -> Result<Resolved, AppError> {
     let id = AuthProviderId::new(provider)?;
-    Ok(credentials::or_session(found, &id, c.paths, c.http)?.map(|(_, key)| key))
+    let request = Request {
+        provider: &id,
+        model,
+        requested: None,
+        generic_key: false,
+        session_key: c.session_keys.get(provider),
+    };
+    policy::resolve(c.paths, c.env, c.http, &request)
 }
 
 /// `ATHENA_<PROVIDER>_CLIENT_ID`: the OAuth client id a device login presents and records.

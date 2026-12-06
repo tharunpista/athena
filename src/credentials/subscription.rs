@@ -44,8 +44,15 @@ pub fn selected(
     paths: &AppPaths,
     provider: &AuthProviderId,
 ) -> Result<Option<(AccountId, SubscriptionEntitlement)>, AppError> {
-    let map = load_all(paths)?;
-    let account = selected_account(&map, provider);
+    Ok(selected_in(&load_all(paths)?, provider)?)
+}
+
+/// As `selected`, over a vault map already read.
+pub fn selected_in(
+    map: &Store,
+    provider: &AuthProviderId,
+) -> Result<Option<(AccountId, SubscriptionEntitlement)>, AuthError> {
+    let account = selected_account(map, provider);
     let found = map
         .get(&entry(provider, &account))
         .map(|json| parse(json))

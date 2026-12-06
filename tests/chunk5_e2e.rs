@@ -104,6 +104,9 @@ fn store_refresh_chat_and_logout_leak_nothing_and_stay_fast() {
     let sb = Sandbox::new(&mock.base);
     let mut shown = Vec::new();
 
+    // The key is for a local-runtime id, which is local-only by default: allow it explicitly.
+    let allow = sb.run(&["auth", "policy", "set", "ollama", "any_configured"], "");
+    assert!(allow.status.success(), "{}", text(&allow));
     let login = sb.run(&["auth", "login", "ollama"], &format!("{KEY}\n"));
     assert!(login.status.success(), "{}", text(&login));
     let vault = sb.read("credentials.vault");

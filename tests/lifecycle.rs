@@ -141,6 +141,13 @@ fn saved_key_and_model_survive_restarts_and_switch_on_the_next_process() {
     );
     fs::write(sb.root.join("home").join("config.toml"), config).unwrap();
 
+    // A local-runtime id is local-only by default; this test uses it with a key, so allow that.
+    let allow = sb.athena(
+        &["auth", "policy", "set", "ollama", "any_configured"],
+        &[],
+        "",
+    );
+    assert!(allow.status.success(), "{}", all_text(&allow));
     // Process 1: store a key from the environment; it lands in ATHENA_HOME/credentials.vault.
     let login = sb.athena(
         &["auth", "login", "ollama", "--from-env", "OLLAMA_API_KEY"],

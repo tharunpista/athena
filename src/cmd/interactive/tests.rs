@@ -1063,13 +1063,15 @@ MyLocal
             "/connect\ncustom\nlmstudio\n{}\n\n\nsk-new\nhello\n/exit\n",
             mock.base
         );
-        let r = session(&input, BTreeMap::new(), |_| {}, &|_| None, Some(stale));
+        let seed = crate::auth::tests_policy::any_for_local_ids;
+        let r = session(&input, BTreeMap::new(), seed, &|_| None, Some(stale));
         assert_eq!(chat_heads(&mock).len(), 1, "{}", r.stderr);
         assert!(r.stdout.contains("hi"), "{}", r.stdout);
     }
 
     fn seed_groq(paths: &AppPaths) {
         let key = crate::config::SecretString::new("sk-secret".into());
+        crate::auth::tests_policy::any_for_local_ids(paths);
         crate::credentials::save_credential(paths, "ollama", &key).unwrap();
     }
 
@@ -1219,6 +1221,7 @@ MyLocal
 
     fn seed_ollama_key(paths: &AppPaths) {
         let key = crate::config::SecretString::new("sk-ollama".into());
+        crate::auth::tests_policy::any_for_local_ids(paths);
         crate::credentials::save_credential(paths, "ollama", &key).unwrap();
     }
 
@@ -1681,7 +1684,8 @@ mod first_run_tests {
         let base = &mock.base;
         let input =
             format!("/connect\ncustom\nlmstudio\n{base}\n\n\nsk-one\n/models\n2\nhello\n/exit\n");
-        let r = first_run(&input, BTreeMap::new(), |_| {}, None);
+        let seed = crate::auth::tests_policy::any_for_local_ids;
+        let r = first_run(&input, BTreeMap::new(), seed, None);
         let heads = mock.heads();
         assert_eq!(r.stderr.matches(HINT).count(), 1, "{}", r.stderr);
         assert!(r.read("credentials.vault").unwrap().contains("sk-one"));
@@ -1854,6 +1858,11 @@ mod lifecycle_tests {
         let mock = Mock::start(&MODELS);
         let base = &mock.base;
         std::fs::create_dir_all(fx.dir.join("home")).unwrap();
+        crate::auth::tests_policy::any_for_local_ids(&AppPaths {
+            athena_home: fx.dir.join("home"),
+            config_file: fx.dir.join("home").join("config.toml"),
+            sessions_dir: fx.dir.clone(),
+        });
 
         // Boot 1: nothing exists. /connect (verified live), /models (saved), chat.
         let input =
@@ -1933,6 +1942,7 @@ fn a_persisted_revocation_keeps_the_key_away_from_the_broker_path() {
         sessions_dir: fx.dir.clone(),
     };
     let key = SecretString::new("sk-test-REVOKE-0001".into());
+    crate::auth::tests_policy::any_for_local_ids(&paths);
     crate::credentials::save_credential(&paths, "ollama", &key).unwrap();
     let http = provider::Agents::new(5);
     let c = Connect {
@@ -1951,7 +1961,7 @@ fn a_persisted_revocation_keeps_the_key_away_from_the_broker_path() {
     let mut err = Vec::new();
     let usable = turn_target(Some(&c), Some(&active), &mut err).unwrap();
     assert!(
-        usable.is_some_and(|(_, k)| k.is_some()),
+        usable.is_some_and(|(_, r)| r.key.is_some()),
         "sanity: usable before revoking"
     );
 

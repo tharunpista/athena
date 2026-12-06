@@ -182,6 +182,18 @@ pub fn selected_session(
         .then_some(account))
 }
 
+/// The selected account's session in a vault map already read, when it holds one.
+pub fn selected_in(
+    map: &Store,
+    provider: &AuthProviderId,
+) -> Result<Option<StoredSession>, AuthError> {
+    let account = selected_account(map, provider);
+    if !map.contains_key(&entry(META_PREFIX, provider, &account)) {
+        return Ok(None);
+    }
+    session_in(map, (provider, &account)).map(Some)
+}
+
 fn revoke_in(
     map: &mut Store,
     provider: &AuthProviderId,

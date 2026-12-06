@@ -11,7 +11,8 @@ use serde_json::Value;
 use super::auth_subscription::{self, Seams};
 use super::exec::open_session;
 use crate::agent;
-use crate::auth::AuthProviderId;
+use crate::auth::policy::{Resolved, Route};
+use crate::auth::AuthType;
 use crate::broker::{AuthorizedRequest, BrokerError, CredentialBroker};
 use crate::cancel::{self, CancelFlag};
 use crate::catalog::scan;
@@ -30,6 +31,8 @@ pub(crate) mod mock;
 mod models;
 #[cfg(test)]
 mod oauth_runtime_tests;
+#[cfg(test)]
+mod policy_tests;
 mod reader;
 #[cfg(test)]
 mod round_trip_tests;
@@ -49,6 +52,8 @@ pub(super) struct ActiveModel {
 pub(super) struct ChatTarget<'a> {
     pub active: &'a ActiveModel,
     pub key: Option<&'a SecretString>,
+    /// What the auth policy chose for this turn, before any credential was used.
+    pub route: Route,
 }
 
 pub(super) struct Settings<'a> {
@@ -177,12 +182,13 @@ impl<'a> Loop<'a> {
         seams: (&mut impl ChatFn, &mut impl ToolFn),
     ) -> Result<(), AppError> {
         let (connect, active) = (self.connect.as_ref(), self.active.as_ref());
-        let Some((model, key)) = turn_target(connect, active, &mut *io.2)? else {
+        let Some((model, resolved)) = turn_target(connect, active, &mut *io.2)? else {
             return Ok(());
         };
         let target = ChatTarget {
             active: model,
-            key: key.as_ref(),
+            key: resolved.key.as_ref(),
+            route: resolved.route,
         };
         chat_turn(&self.env, &target, text, &mut self.transcript, io, seams)
     }
@@ -380,18 +386,18 @@ fn next_line(input: &mut impl BufRead, cancel: &CancelFlag) -> Result<Option<Str
     Ok((read > 0).then_some(line))
 }
 
-/// The model and key for this turn; with none to use, says why on `err` and returns `None`.
+/// The model and credential for this turn; with none to use, says why on `err` and returns `None`.
 fn turn_target<'a>(
     connect: Option<&Connect>,
     active: Option<&'a ActiveModel>,
     err: &mut dyn Write,
-) -> Result<Option<(&'a ActiveModel, Option<SecretString>)>, AppError> {
+) -> Result<Option<(&'a ActiveModel, Resolved)>, AppError> {
     let Some(model) = active else {
         writeln!(err, "no model selected — run /models first")?;
         return Ok(None);
     };
     match turn_key(connect, model) {
-        Ok(key) => Ok(Some((model, key))),
+        Ok(resolved) => Ok(Some((model, resolved))),
         Err(e) => {
             writeln!(err, "athena: {e}")?;
             Ok(None)
@@ -399,26 +405,26 @@ fn turn_target<'a>(
     }
 }
 
-/// The credential for this turn, read fresh so a removed key stops working at once. Without a
-/// `Connect` (no credential store) the chat seam decides; an https endpoint needs a key.
-fn turn_key(
-    connect: Option<&Connect>,
-    model: &ActiveModel,
-) -> Result<Option<SecretString>, AppError> {
-    let Some(c) = connect else { return Ok(None) };
-    let id = AuthProviderId::new(&model.provider)?;
-    if credentials::subscription::selected(c.paths, &id)?.is_some() {
-        // Reached through the vendor CLI: there is no key to resolve or to demand.
-        return Ok(None);
-    }
-    let key = connect::resolve_key(c, &model.provider)?;
-    if key.is_none() && model.base_url.starts_with("https://") {
+/// The credential for this turn, after the auth policy allowed it and read fresh so a removed key
+/// stops working at once. Without a `Connect` (no credential store) the chat seam decides; an
+/// https endpoint needs a key.
+fn turn_key(connect: Option<&Connect>, model: &ActiveModel) -> Result<Resolved, AppError> {
+    let Some(c) = connect else {
+        return Ok(Resolved {
+            route: Route::Unauthenticated,
+            key: None,
+        });
+    };
+    let resolved = connect::resolve(c, &model.provider, Some(&model.model))?;
+    // A subscription is reached through the vendor CLI: there is no key to demand.
+    let subscribed = resolved.route == Route::Credential(AuthType::CliSubscription);
+    if resolved.key.is_none() && !subscribed && model.base_url.starts_with("https://") {
         return Err(AppError::Config(format!(
             "no credential for provider `{}`: run /connect",
             model.provider
         )));
     }
-    Ok(key)
+    Ok(resolved)
 }
 
 /// One chat turn's authorization on the session broker. The key was read fresh for this turn, so
@@ -484,6 +490,44 @@ fn stdin_reader(cancel: &CancelFlag) -> reader::ChannelReader<'_> {
         reader::pump_lines(std::io::BufReader::new(std::io::stdin()), want_rx, lines_tx)
     });
     reader::ChannelReader::new(want_tx, lines_rx, cancel)
+}
+
+/// What one chat request needs besides the turn itself.
+pub(super) struct ChatEnv<'a> {
+    pub paths: &'a AppPaths,
+    pub subscription: &'a Seams<'a>,
+    pub http: &'a provider::Agents,
+    pub cancel: &'a CancelFlag,
+    pub tool_schemas: &'a Value,
+}
+
+/// One chat request, sent only the way the auth policy chose for this turn: through the vendor
+/// CLI for a subscription (never started otherwise), else over HTTP through the session broker.
+pub(super) fn chat_once(
+    env: &ChatEnv,
+    broker: &mut CredentialBroker,
+    target: &ChatTarget,
+    messages: &Value,
+    on_delta: &mut dyn FnMut(&str) -> Result<(), AppError>,
+) -> Result<ChatTurn, AppError> {
+    let active = target.active;
+    if target.route == Route::Credential(AuthType::CliSubscription) {
+        let model = (&*active.provider, &*active.model);
+        let turn =
+            auth_subscription::chat_turn(env.paths, env.subscription, model, messages, on_delta)?;
+        return turn.ok_or_else(|| {
+            AppError::Config(format!(
+                "no subscription is connected for `{}`: run `athena auth subscription connect {} <account>`",
+                active.provider, active.provider
+            ))
+        });
+    }
+    let id = (&*active.provider, &*active.base_url, target.key);
+    let seams = (env.cancel, env.tool_schemas);
+    let send = |relay: &mut dyn FnMut(&str) -> _| {
+        broker_chat(broker, env.http, seams, target, messages, relay)
+    };
+    scan::chat_recorded(&env.paths.athena_home, id, &active.model, on_delta, send)
 }
 
 /// One chat request through the session broker, with the turn's key.
@@ -557,24 +601,15 @@ pub fn run(cli: &Cli) -> Result<(), AppError> {
         model: active,
         connect: Some(connect),
     };
+    let chat_env = ChatEnv {
+        paths: &paths,
+        subscription: &subscription_seams,
+        http: &http,
+        cancel: &cancel,
+        tool_schemas: &tool_schemas,
+    };
     let chat = |target: &ChatTarget, messages: &Value, on_delta: &mut dyn FnMut(&str) -> _| {
-        let seams = (&cancel, &tool_schemas);
-        let active = target.active;
-        let subscription = auth_subscription::chat_turn(
-            &paths,
-            &subscription_seams,
-            (&active.provider, &active.model),
-            messages,
-            on_delta,
-        )?;
-        if let Some(turn) = subscription {
-            return Ok(turn);
-        }
-        let id = (&*active.provider, &*active.base_url, target.key);
-        let send = |relay: &mut dyn FnMut(&str) -> _| {
-            broker_chat(&mut broker, &http, seams, target, messages, relay)
-        };
-        scan::chat_recorded(&paths.athena_home, id, &active.model, on_delta, send)
+        chat_once(&chat_env, &mut broker, target, messages, on_delta)
     };
     run_loop(
         &mut input,
