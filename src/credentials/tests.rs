@@ -130,10 +130,12 @@ fn save_creates_home_and_leaves_no_temp_file() {
     save_credential(&p, "a", &key("k1")).unwrap();
     save_credential(&p, "b", &key("k2")).unwrap();
     save_credential(&p, "a", &key("k3")).unwrap();
-    let names: Vec<_> = fs::read_dir(&tmp.0)
+    // read_dir order is filesystem-defined (Linux differs from Windows), so sort before comparing.
+    let mut names: Vec<_> = fs::read_dir(&tmp.0)
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
+    names.sort();
     assert_eq!(names, ["credentials.lock", "credentials.vault"]);
     let map = load_credentials(&p).unwrap();
     assert_eq!(map["a"].as_str(), "k3");

@@ -692,11 +692,13 @@ fn shell_refuses_a_link_that_resolves_into_se_home() {
         let _ = fs::remove_dir_all(&root);
         return;
     }
-    let out = approved_protected(
-        &root,
-        &[home],
-        &format!("echo x> spawned.txt & type lnk{BS}credentials.vault"),
-    );
+    // Each shell needs its own path separator: `\` is a literal character to sh, so the
+    // guard would never see the link there.
+    #[cfg(windows)]
+    let command = format!("echo x> spawned.txt & type lnk{BS}credentials.vault");
+    #[cfg(not(windows))]
+    let command = "echo x > spawned.txt; cat lnk/credentials.vault".to_owned();
+    let out = approved_protected(&root, &[home], &command);
     assert!(
         out.starts_with("error:") && out.contains("protected"),
         "{out}"
