@@ -1,5 +1,7 @@
 //! Shell tool command building, environment scrubbing and the protected-path guard.
 
+use std::ffi::{OsStr, OsString};
+
 use super::*;
 
 pub(super) fn shell_command(command: &str) -> Command {
@@ -20,56 +22,62 @@ pub(super) fn shell_command(command: &str) -> Command {
     }
 }
 
-/// Removes credentials from what the child shell inherits.
-pub(super) fn scrub_env(cmd: &mut Command) {
-    let inherited = std::env::vars_os().map(|(name, _)| name);
-    let explicit: Vec<_> = cmd.get_envs().map(|(name, _)| name.to_owned()).collect();
-    for name in inherited.chain(explicit) {
-        if is_sensitive_name(&name.to_string_lossy()) {
-            cmd.env_remove(name);
+/// The only variables a child process may inherit: what the OS and language runtimes need to start,
+/// find their files and print text. Anything else is withheld, so a secret under a name nobody
+/// listed (`CUSTOM_CORP_SECRET`) never reaches a child.
+const ALLOWED_ENV: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
+    "USER",
+    "LOGNAME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+];
+
+/// Windows variable names are case-insensitive (`Path` is `PATH`); elsewhere they are exact.
+pub(crate) fn is_allowed_name(name: &str) -> bool {
+    ALLOWED_ENV.iter().any(|allowed| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(allowed)
+        } else {
+            name == *allowed
         }
-    }
+    })
 }
 
-const SENSITIVE_SUFFIXES: [&str; 6] = [
-    "_KEY",
-    "_TOKEN",
-    "_SECRET",
-    "_PASSWORD",
-    "_CREDENTIAL",
-    "_PAT",
-];
-const SENSITIVE_PARTS: [&str; 10] = [
-    "ACCESS_KEY",
-    "APIKEY",
-    "PASSWD",
-    "PASSPHRASE",
-    "PASS",
-    "DATABASE_URL",
-    "DSN",
-    "PRIVATE_KEY",
-    "CREDENTIALS",
-    "SESSION_TOKEN",
-];
-const SENSITIVE_EXACT: [&str; 9] = [
-    "ATHENA_VAULT_PASSPHRASE",
-    "ATHENA_HOME",
-    "GITHUB_PAT",
-    "TOKEN",
-    "PASSWORD",
-    "SECRET",
-    "KEY",
-    "API_KEY",
-    "AUTH",
-];
-
-/// Case-insensitive, because Windows variable names are. This is a name blocklist, so it errs
-/// toward removing: `PASS` also drops names such as `COMPASS`.
-pub(super) fn is_sensitive_name(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    SENSITIVE_EXACT.contains(&name.as_str())
-        || SENSITIVE_SUFFIXES.iter().any(|s| name.ends_with(s))
-        || SENSITIVE_PARTS.iter().any(|p| name.contains(p))
+/// Clears the child's environment, then re-adds only allowed variables: the parent's under their
+/// own spelling, and any the caller set explicitly. A caller value outside the list is dropped.
+pub(crate) fn scrub_env(cmd: &mut Command) {
+    let explicit: Vec<(OsString, Option<OsString>)> = cmd
+        .get_envs()
+        .map(|(name, value)| (name.to_owned(), value.map(OsStr::to_owned)))
+        .collect();
+    cmd.env_clear();
+    for (name, value) in std::env::vars_os() {
+        if is_allowed_name(&name.to_string_lossy()) {
+            cmd.env(name, value);
+        }
+    }
+    for (name, value) in explicit {
+        if let Some(value) = value.filter(|_| is_allowed_name(&name.to_string_lossy())) {
+            cmd.env(name, value);
+        }
+    }
 }
 
 /// Lowercase, `/` separators, no `\\?\` prefix and no doubled slashes, so spelling variants of

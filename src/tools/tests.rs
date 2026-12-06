@@ -356,7 +356,7 @@ fn env_dump_command() -> std::process::Command {
 }
 
 #[test]
-fn child_environment_drops_credential_variables_but_keeps_others() {
+fn child_environment_keeps_only_allowlisted_variables() {
     let mut cmd = env_dump_command();
     let secret = "planted-fake-value-0001";
     for name in [
@@ -367,23 +367,84 @@ fn child_environment_drops_credential_variables_but_keeps_others() {
         "DB_PASSWORD",
         "AWS_CREDENTIAL",
         "ATHENA_VAULT_PASSPHRASE",
+        "CUSTOM_CORP_SECRET",
+        "ATHENA_PLAIN_SETTING",
     ] {
         cmd.env(name, secret);
     }
-    cmd.env("ATHENA_PLAIN_SETTING", "kept-value");
+    cmd.env("TERM", "kept-value");
     scrub_env(&mut cmd);
     let dump = run_and_capture(cmd);
-    assert!(!dump.contains(secret), "a credential variable leaked");
-    assert!(dump.contains("kept-value"));
+    assert!(!dump.contains(secret), "a non-allowlisted variable leaked");
+    assert!(
+        dump.contains("kept-value"),
+        "an allowlisted variable was dropped"
+    );
 }
 
 #[test]
-fn generic_key_suffix_is_scrubbed_but_path_is_not() {
-    for name in ["AWS_SECRET_ACCESS_KEY", "MY_KEY", "my_key"] {
-        assert!(is_sensitive_name(name), "{name}");
+fn only_the_named_runtime_basics_are_allowed() {
+    for name in [
+        "AWS_SECRET_ACCESS_KEY",
+        "MY_KEY",
+        "KEYBOARD",
+        "ATHENA_PLAIN_SETTING",
+    ] {
+        assert!(!is_allowed_name(name), "{name}");
     }
-    for name in ["PATH", "KEYBOARD", "ATHENA_PLAIN_SETTING"] {
-        assert!(!is_sensitive_name(name), "{name}");
+    for name in ["PATH", "SYSTEMROOT", "TEMP"] {
+        assert!(is_allowed_name(name), "{name}");
+    }
+    assert_eq!(is_allowed_name("Path"), cfg!(windows));
+}
+
+const PROBE_FLAG: &str = "ATHENA_ENV_PROBE_CHILD";
+const DUMP_BEGIN: &str = "----ENV-DUMP-BEGIN----";
+const DUMP_END: &str = "----ENV-DUMP-END----";
+
+/// Runs only as the child of `parent_inherits_no_unlisted_secret`: it starts a real child through
+/// the production path and prints the environment that child saw.
+#[test]
+fn env_probe_child() {
+    if std::env::var_os(PROBE_FLAG).is_none() {
+        return;
+    }
+    let cancel = CancelFlag::new();
+    let finished = crate::tools::process::run_program(
+        env_dump_command(),
+        String::new(),
+        Duration::from_secs(20),
+        &cancel,
+    )
+    .unwrap_or_else(|_| panic!("the probe child could not run"));
+    println!("{DUMP_BEGIN}\n{}\n{DUMP_END}", finished.stdout);
+}
+
+/// A secret the parent process inherits (not set on the command) never reaches a grandchild.
+#[test]
+fn parent_inherits_no_unlisted_secret() {
+    let names = ["CUSTOM_CORP_SECRET", "INTERNAL_AUTH_PASS"];
+    let values = ["planted-fake-value-0002", "planted-fake-value-0003"];
+    let mut probe = std::process::Command::new(std::env::current_exe().unwrap());
+    probe
+        .args(["tools::tests::env_probe_child", "--exact", "--nocapture"])
+        .env(PROBE_FLAG, "1");
+    for (name, value) in names.iter().zip(values) {
+        probe.env(name, value);
+    }
+    let out = probe.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let dump = text
+        .split_once(DUMP_BEGIN)
+        .and_then(|(_, rest)| rest.split_once(DUMP_END))
+        .map(|(dump, _)| dump.to_owned())
+        .unwrap_or_else(|| panic!("no dump from the probe: {text}"));
+    assert!(
+        dump.to_ascii_uppercase().contains("PATH="),
+        "the dump is not real: {dump}"
+    );
+    for leaked in names.iter().chain(values.iter()) {
+        assert!(!dump.contains(leaked), "{leaked} reached the child");
     }
 }
 

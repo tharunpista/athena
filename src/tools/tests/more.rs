@@ -59,7 +59,7 @@ fn approval_of_a_very_long_command_is_refused_and_says_what_is_hidden() {
 }
 
 #[test]
-fn more_credential_name_patterns_are_scrubbed_and_basics_survive() {
+fn unlisted_names_matching_any_credential_pattern_are_withheld() {
     for name in [
         "AWS_ACCESS_KEY_ID",
         "MYAPIKEY",
@@ -80,7 +80,7 @@ fn more_credential_name_patterns_are_scrubbed_and_basics_survive() {
         "API_KEY",
         "auth",
     ] {
-        assert!(is_sensitive_name(name), "{name} must be scrubbed");
+        assert!(!is_allowed_name(name), "{name} must be withheld");
     }
     for name in [
         "PATH",
@@ -93,7 +93,7 @@ fn more_credential_name_patterns_are_scrubbed_and_basics_survive() {
         "TERM",
         "PATHEXT",
     ] {
-        assert!(!is_sensitive_name(name), "{name} must survive");
+        assert!(is_allowed_name(name), "{name} must survive");
     }
 }
 

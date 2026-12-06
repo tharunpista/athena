@@ -5,6 +5,7 @@ use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub(crate) use super::shell::scrub_env;
 use super::*;
 
 /// How long to wait for pipes to close after the process exits (a grandchild may hold them).

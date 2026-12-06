@@ -191,6 +191,23 @@ fn the_per_provider_cap_refuses_then_frees_a_slot_on_drop() {
     assert!(acquire_key(&broker, KEY).is_ok());
 }
 
+/// A panic while a lease is held must return its slot: unwinding drops the lease, and the cap
+/// must then admit a new request. The panic carries no key.
+#[test]
+fn a_panic_while_holding_a_lease_releases_its_slot() {
+    let broker = CredentialBroker::with_limits(1, 1);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _held = acquire_key(&broker, KEY).unwrap();
+        assert!(acquire_key(&broker, KEY).is_err(), "the cap of one holds");
+        panic!("planted panic while leased");
+    }));
+    assert!(outcome.is_err());
+    assert!(
+        acquire_key(&broker, KEY).is_ok(),
+        "the slot leaked on unwind"
+    );
+}
+
 #[test]
 fn the_global_cap_applies_across_providers() {
     let broker = CredentialBroker::with_limits(4, 2);

@@ -29,7 +29,6 @@ pub const STATUS_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long one delegated turn may take.
 pub const TURN_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_MODEL_NAME: usize = 128;
-const ENV_PREFIX: &str = "ATHENA_";
 
 /// What a subscription account can and cannot do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,15 +280,7 @@ fn not_found(name: &str) -> AppError {
 fn command(binary: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(binary);
     command.args(args);
-    for (name, _) in std::env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with(ENV_PREFIX)
-        {
-            command.env_remove(name);
-        }
-    }
+    crate::tools::process::scrub_env(&mut command);
     command
 }
 
