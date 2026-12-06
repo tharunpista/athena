@@ -4,47 +4,70 @@ A standalone engineering agent for your terminal. It reads your project, edits f
 shell commands when you approve them, and talks to the model provider you choose, using your own
 API key or your own provider login.
 
-Written in Rust. Runs on Windows and Linux.
+Written in Rust. Runs on Windows and Linux (macOS works through the Linux installer).
 
 ## 1. Install
 
-You need Git and Rust. Install Rust from <https://rustup.rs>, then open a new terminal.
+One command. It installs anything missing (Git, a C compiler or Visual Studio C++ Build Tools, and
+Rust), downloads the source, builds it and installs `athena` for your user.
 
-### Windows
-
-PowerShell:
-
-```powershell
-git clone https://github.com/tharunpista/athena.git
-cd athena
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
-
-The installer builds Athena, copies `athena.exe` to `%LOCALAPPDATA%\Programs\athena\bin`, and adds
-that folder to your user PATH. Open a new terminal and run `athena --version`.
-
-Use `-NoPath` to skip the PATH change, or set `ATHENA_INSTALL_DIR` to install somewhere else.
-
-### Linux (and macOS)
+**Linux and macOS**
 
 ```sh
-git clone https://github.com/tharunpista/athena.git
-cd athena
-sh install.sh
+curl -fsSL https://raw.githubusercontent.com/tharunpista/athena/main/install.sh | sh
 ```
 
-The installer builds Athena and copies it to `~/.local/bin/athena`. If that folder is not on your
-PATH, the script prints the line to add to `~/.bashrc` or `~/.zshrc`. Open a new terminal and run
-`athena --version`.
+**Windows** (PowerShell)
 
-Use `PREFIX=/some/path sh install.sh` to install somewhere else.
+```powershell
+irm https://raw.githubusercontent.com/tharunpista/athena/main/install.ps1 | iex
+```
 
-### Check the install
+The first install takes a while: the build tools and the compile are large. Linux asks for your
+password once, for the system packages. Windows may show a permission prompt for the build tools.
+
+Open a new terminal and check it works:
 
 ```sh
 athena --version
 athena doctor
 ```
+
+Install locations: `~/.local/bin/athena` on Linux and macOS, and `%LOCALAPPDATA%\Programs\athena\bin`
+on Windows (added to your PATH). The source is kept in `~/.local/src/athena` and
+`%LOCALAPPDATA%\athena-src`.
+
+Options, set before you run the command:
+
+| Variable | Purpose |
+|---|---|
+| `PREFIX` (Linux) | install to `$PREFIX/bin` instead of `~/.local/bin` |
+| `ATHENA_INSTALL_DIR` (Windows) | install folder instead of `%LOCALAPPDATA%\Programs\athena` |
+| `ATHENA_SRC` | where to keep the source |
+| `ATHENA_NO_PATH=1` (Windows) | do not change your PATH |
+
+### Update
+
+Run the same install command again. It pulls the latest source, rebuilds and replaces the binary.
+Your keys and settings are kept.
+
+### Uninstall
+
+- Linux and macOS: `rm ~/.local/bin/athena` and `rm -rf ~/.local/src/athena`
+- Windows: delete `%LOCALAPPDATA%\Programs\athena` and `%LOCALAPPDATA%\athena-src`, then remove that
+  bin folder from your PATH.
+- Optional: delete your data folder `~/.athena` (keys, sessions, cache). This cannot be undone.
+
+### Build from a clone (developers)
+
+```sh
+git clone https://github.com/tharunpista/athena.git
+cd athena
+sh install.sh                                  # Linux and macOS
+powershell -ExecutionPolicy Bypass -File install.ps1   # Windows
+```
+
+The installer uses the checkout you are in instead of downloading the source.
 
 ## 2. Give it your key
 
@@ -134,23 +157,6 @@ timeout_secs = 60
 Settings priority: command-line flags, then `ATHENA_*` environment variables, then `config.toml`,
 then defaults.
 
-## 5. Update
-
-Athena does not update itself. To update, pull the latest code and run the installer again:
-
-```sh
-cd athena
-git pull
-sh install.sh          # Windows: powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
-
-## 6. Uninstall
-
-1. Delete the binary: `~/.local/bin/athena` on Linux or macOS, or
-   `%LOCALAPPDATA%\Programs\athena` on Windows.
-2. Optional: delete your data folder `~/.athena` (keys, sessions, cache). This cannot be undone.
-3. Optional: remove the install folder from your PATH.
-
 ## Your data
 
 Everything lives in `~/.athena` (or `ATHENA_HOME`):
@@ -198,6 +204,6 @@ CI runs these on Windows and Linux.
 ## Status
 
 Early software. Tested against mock servers and mock CLI programs, not live providers. Prebuilt
-binaries are not published yet; build from source with the installer.
+binaries are not published yet; the installer builds from source.
 
 License: Apache-2.0, as declared in `Cargo.toml`.
