@@ -3,12 +3,13 @@
 use std::io::Write;
 
 use crate::auth::policy::{self, Refusal, Request, Route};
-use crate::auth::{AuthError, AuthProviderId};
+use crate::auth::subscription::{listed_models, ADAPTERS};
+use crate::auth::{AuthError, AuthProviderId, AuthType};
 use crate::cancel::CancelFlag;
 use crate::catalog::scan;
 use crate::catalog::{ProbeConfig, Target};
 use crate::cli::Cli;
-use crate::config::{process_env, AppPaths, Config, Env, SecretString};
+use crate::config::{process_env, AppPaths, Config, Env};
 use crate::credentials;
 use crate::error::AppError;
 use crate::provider;
@@ -73,7 +74,7 @@ fn request_key(
     agent: &provider::Agents,
     name: &str,
     paths: &AppPaths,
-) -> Result<Option<SecretString>, AppError> {
+) -> Result<policy::Resolved, AppError> {
     let id = AuthProviderId::new(name)?;
     let request = Request {
         provider: &id,
@@ -82,7 +83,24 @@ fn request_key(
         generic_key: false,
         session_key: None,
     };
-    Ok(policy::resolve(paths, &process_env, agent, &request)?.key)
+    policy::resolve(paths, &process_env, agent, &request)
+}
+
+/// What the subscription entitles, when the policy routes `name` to one. It is listed from the
+/// stored entitlement: no key exists, and no HTTP request is made.
+fn entitled_models(
+    resolved: &policy::Resolved,
+    name: &str,
+    paths: &AppPaths,
+) -> Result<Option<Vec<String>>, AppError> {
+    if resolved.route != Route::Credential(AuthType::CliSubscription) {
+        return Ok(None);
+    }
+    let id = AuthProviderId::new(name)?;
+    let selected = credentials::subscription::selected(paths, &id)?;
+    Ok(Some(selected.map_or_else(Vec::new, |(_, ent)| {
+        listed_models(&ADAPTERS, &id, &ent)
+    })))
 }
 
 fn list_one(
@@ -92,7 +110,12 @@ fn list_one(
     name: &str,
 ) -> Result<Vec<String>, AppError> {
     let base_url = provider::resolve_base_url(name, &config.providers)?;
-    let key = request_key(agent, name, paths)?;
+    let resolved = request_key(agent, name, paths)?;
+    if let Some(models) = entitled_models(&resolved, name, paths)? {
+        return Ok(models);
+    }
+    resolved.check_destination(name, &base_url)?;
+    let key = resolved.key;
     // No key means no request: https providers fail here, local http ones go unauthenticated.
     super::exec::check_credential(name, &base_url, key.is_some())?;
     provider::list_models_with(&agent.route(name, &base_url)?, key.as_ref())
@@ -106,7 +129,15 @@ fn refresh_one(
     name: &str,
 ) -> Result<String, AppError> {
     let base_url = provider::resolve_base_url(name, &config.providers)?;
-    let key = request_key(agent, name, paths)?;
+    let resolved = request_key(agent, name, paths)?;
+    if let Some(models) = entitled_models(&resolved, name, paths)? {
+        return Ok(format!(
+            "{name}: subscription, {} entitled, nothing probed",
+            models.len()
+        ));
+    }
+    resolved.check_destination(name, &base_url)?;
+    let key = resolved.key;
     super::exec::check_credential(name, &base_url, key.is_some())?;
     let target = Target {
         provider: name.to_owned(),
@@ -241,9 +272,10 @@ base_url = \"https://api.acme.test/v1\"
         let (config, paths) = setup(&unique_dir("nokey"), toml);
         let agent = provider::Agents::new(1);
         let err = list_one(&agent, &config, &paths, "acme-nokey").unwrap_err();
+        // An unregistered id never gets an unauthenticated route: the policy refuses it.
         assert!(
-            matches!(&err, AppError::Config(m) if m
-                == "no credential for provider `acme-nokey`: run `athena auth login acme-nokey`"),
+            err.to_string()
+                .contains("no credential allowed by auth policy `any_configured` for `acme-nokey`"),
             "{err}"
         );
     }
@@ -310,10 +342,41 @@ base_url = \"{}\"
         let bearer = endpoint("vllm", record(url, LocalAuthMode::BearerToken, false), true);
         local::save(&paths, &bearer).unwrap();
         let agent = provider::Agents::new(5);
-        let key = request_key(&agent, "vllm", &paths).unwrap().unwrap();
+        let key = request_key(&agent, "vllm", &paths).unwrap().key.unwrap();
         assert_eq!(key.expose(), TOKEN);
         let open = endpoint("vllm", record(url, LocalAuthMode::None, false), false);
         local::save(&paths, &open).unwrap();
-        assert!(request_key(&agent, "vllm", &paths).unwrap().is_none());
+        assert!(request_key(&agent, "vllm", &paths).unwrap().key.is_none());
+    }
+
+    #[test]
+    fn a_subscription_lists_its_entitled_models_with_no_key_and_no_request() {
+        use crate::auth::tests_subscription::{entitlement, Behavior};
+        use crate::auth::{AccountId, AuthProviderId};
+        use crate::cmd::tests_auth_subscription::Rig;
+        use crate::credentials::subscription as stored;
+        // `athena models` uses the shipped adapters, so this runs against the real `anthropic` CLI.
+        let rig = Rig::new(&Behavior::Reply("ok", 0));
+        let ids = (
+            AuthProviderId::new("anthropic").unwrap(),
+            AccountId::new("work").unwrap(),
+        );
+        let mut ent = entitlement();
+        ent.models = vec!["claude-*".to_owned()];
+        stored::save_entitlement(&rig.paths(), (&ids.0, &ids.1), &ent).unwrap();
+        let (config, _) = setup(&rig.home.0, "");
+        let agent = provider::Agents::new(1);
+        let listed = list_one(&agent, &config, &rig.paths(), "anthropic").unwrap();
+        assert_eq!(
+            listed,
+            [
+                "claude-fable-5-2",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-haiku-5-5"
+            ]
+        );
+        let line = refresh_one(&agent, &config, &rig.paths(), "anthropic").unwrap();
+        assert!(line.starts_with("anthropic: subscription"), "{line}");
     }
 }

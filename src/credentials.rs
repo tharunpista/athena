@@ -216,8 +216,18 @@ fn load_all(paths: &AppPaths) -> Result<Store, AppError> {
 /// A provider whose resolved account is revoked, expired or corrupt is omitted, never replaced
 /// by another account's key. A missing vault is an empty map; nothing is created. Errors never
 /// quote any file.
+#[cfg(test)]
 pub fn load_credentials(paths: &AppPaths) -> Result<Store, AppError> {
     Ok(accounts::effective_keys(
+        &load_all(paths)?,
+        accounts::unix_now()?,
+    ))
+}
+
+/// The providers with a usable key on their selected account, by name only. Menus use this for
+/// "connected" marks, so a provider's key value is never copied out for a menu.
+pub fn key_presence(paths: &AppPaths) -> Result<std::collections::BTreeSet<String>, AppError> {
+    Ok(accounts::key_providers(
         &load_all(paths)?,
         accounts::unix_now()?,
     ))

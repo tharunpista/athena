@@ -36,6 +36,12 @@ fn run(cloud: bool, mode: &AuthMode, c: &Candidates) -> Result<Route, AuthError>
     evaluate((&id(), cloud), mode, None, c)
 }
 
+/// Like `run` for a registered local runtime (`ollama`), the only kind that may go unauthenticated.
+fn run_local(mode: &AuthMode, c: &Candidates) -> Result<Route, AuthError> {
+    let runtime = AuthProviderId::new("ollama").unwrap();
+    evaluate((&runtime, false), mode, None, c)
+}
+
 #[test]
 fn any_configured_keeps_the_baseline_precedence() {
     let any = AuthMode::AnyConfigured;
@@ -164,13 +170,18 @@ fn a_cloud_provider_never_gets_an_unauthenticated_route() {
     }
     // A local runtime with nothing stored does, when the policy names the local method.
     assert_eq!(
-        run(false, &AuthMode::LocalOnly, &Candidates::default()),
+        run_local(&AuthMode::LocalOnly, &Candidates::default()),
         Ok(Route::Unauthenticated)
     );
     assert_eq!(
-        run(false, &AuthMode::AnyConfigured, &Candidates::default()),
+        run_local(&AuthMode::AnyConfigured, &Candidates::default()),
         Ok(Route::Unauthenticated)
     );
+    // An unregistered id fails closed even when it is not flagged cloud.
+    assert!(matches!(
+        run(false, &AuthMode::AnyConfigured, &Candidates::default()),
+        Err(AuthError::NoAllowedCredential { .. })
+    ));
     // ... but not beside a stored key the policy would have to ignore.
     let keyed = with(&[AuthType::ApiKey]);
     assert!(matches!(

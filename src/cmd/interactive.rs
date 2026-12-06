@@ -397,7 +397,12 @@ fn turn_target<'a>(
         return Ok(None);
     };
     match turn_key(connect, model) {
-        Ok(resolved) => Ok(Some((model, resolved))),
+        Ok(resolved) => {
+            for line in resolved.fallback_notices() {
+                writeln!(err, "{line}")?;
+            }
+            Ok(Some((model, resolved)))
+        }
         Err(e) => {
             writeln!(err, "athena: {e}")?;
             Ok(None)
@@ -406,16 +411,18 @@ fn turn_target<'a>(
 }
 
 /// The credential for this turn, after the auth policy allowed it and read fresh so a removed key
-/// stops working at once. Without a `Connect` (no credential store) the chat seam decides; an
-/// https endpoint needs a key.
+/// stops working at once. Without a `Connect` there is no policy to consult, so the turn is refused
+/// rather than sent unauthenticated; an https endpoint needs a key.
 fn turn_key(connect: Option<&Connect>, model: &ActiveModel) -> Result<Resolved, AppError> {
     let Some(c) = connect else {
-        return Ok(Resolved {
-            route: Route::Unauthenticated,
-            key: None,
-        });
+        return Err(AppError::Config(format!(
+            "no credential store is open, so the turn for `{}` is refused",
+            model.provider
+        )));
     };
     let resolved = connect::resolve(c, &model.provider, Some(&model.model))?;
+    // The turn's token only goes to the endpoint it was read for, never the model's own URL.
+    resolved.check_destination(&model.provider, &model.base_url)?;
     // A subscription is reached through the vendor CLI: there is no key to demand.
     let subscribed = resolved.route == Route::Credential(AuthType::CliSubscription);
     if resolved.key.is_none() && !subscribed && model.base_url.starts_with("https://") {

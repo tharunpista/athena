@@ -20,7 +20,7 @@ pub use errors::{auth_rejected_message, ErrorKind, ProviderError};
 use ssrf::looks_like_html;
 pub use ssrf::{
     base_url_looks_like_web_page, is_dashboard_url, local_endpoint_flag, register_local_endpoint,
-    validate_local_endpoint_url,
+    unregister_local_endpoint, validate_local_endpoint_url,
 };
 pub use transport::Agents;
 pub use transport::Route;
@@ -174,6 +174,12 @@ pub fn builtin_base_url(provider: &str) -> Option<&'static str> {
 
 /// True for a built-in provider that is not local: its credential is an API key or OAuth session,
 /// never a local endpoint.
+/// True only for a registered local runtime (ollama, lmstudio). Any other id is unknown, and an
+/// unknown id may use a local endpoint only once one is registered for it.
+pub fn is_local_runtime(provider: &str) -> bool {
+    registry::find(provider).is_some_and(|def| def.is_local())
+}
+
 pub fn is_cloud_provider(provider: &str) -> bool {
     registry::find(provider).is_some_and(|def| !def.is_local())
 }

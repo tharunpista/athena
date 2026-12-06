@@ -164,11 +164,82 @@ fn models_lists_a_subscription_with_its_hints_and_claims_no_model_works() {
     let rig = Rig::new(&Behavior::Reply("ok", 0));
     let said = drive(&rig, &format!("{CONNECT_CLI}/models\n/exit\n"));
     assert!(said.out.contains("mockprov"), "{}", said.out);
-    assert!(said.out.contains("mock-*"), "{}", said.out);
+    assert!(said.out.contains("mock-a, mock-large"), "{}", said.out);
+    assert!(!said.out.contains("mock-*"), "{}", said.out);
     assert!(
         said.out.contains("subscription: use -m mockprov/<model>"),
         "{}",
         said.out
     );
     assert!(!said.out.contains("[verified"), "{}", said.out);
+}
+
+type Change = fn(&mut crate::auth::subscription::SubscriptionEntitlement);
+
+/// Rewrites the stored entitlement, as a revocation or an expiry would.
+fn alter(rig: &Rig, change: impl FnOnce(&mut crate::auth::subscription::SubscriptionEntitlement)) {
+    let paths = rig.paths();
+    let (provider, account, mut ent) = stored::list_entitlements(&paths).unwrap().remove(0);
+    change(&mut ent);
+    stored::save_entitlement(&paths, (&provider, &account), &ent).unwrap();
+}
+
+#[test]
+fn model_refuses_an_unentitled_model_and_no_turn_runs() {
+    let rig = Rig::new(&Behavior::Reply("ok", 0));
+    let input = format!("{CONNECT_CLI}/model mockprov/gpt-9\nhello\n/exit\n");
+    let said = drive(&rig, &input);
+    assert!(said.err.contains("not entitled"), "{}", said.err);
+    assert!(said.err.contains("no model selected"), "{}", said.err);
+    assert!(!calls(&rig).contains("turn"), "{}", calls(&rig));
+}
+
+#[test]
+fn model_refuses_a_revoked_or_expired_subscription() {
+    let cases: [(Change, &str); 2] = [
+        (|e| e.status = AuthStatus::Revoked, "revoked"),
+        (|e| e.expires_at = Some(1), "expired"),
+    ];
+    for (change, word) in cases {
+        let rig = Rig::new(&Behavior::Reply("ok", 0));
+        drive(&rig, &format!("{CONNECT_CLI}/exit\n"));
+        alter(&rig, change);
+        let said = drive(&rig, "/model mockprov/mock-1\nhello\n/exit\n");
+        assert!(said.err.to_lowercase().contains(word), "{}", said.err);
+        assert!(!calls(&rig).contains("turn"), "{}", calls(&rig));
+    }
+}
+
+#[test]
+fn model_refuses_an_unregistered_provider_id() {
+    let rig = Rig::new(&Behavior::Reply("ok", 0));
+    let said = drive(&rig, "/model nosuch/m\nhello\n/exit\n");
+    assert!(said.err.contains("athena:"), "{}", said.err);
+    assert!(said.err.contains("no model selected"), "{}", said.err);
+    assert!(!calls(&rig).contains("turn"), "{}", calls(&rig));
+}
+
+#[test]
+fn refresh_models_lists_a_subscription_offline_without_a_key() {
+    let rig = Rig::new(&Behavior::Reply("ok", 0));
+    let said = drive(&rig, &format!("{CONNECT_CLI}/refresh-models\n/exit\n"));
+    assert!(said.out.contains("mockprov (subscription)"), "{}", said.out);
+    assert!(said.out.contains("mock-a, mock-large"), "{}", said.out);
+    assert!(!said.out.contains("mock-*"), "{}", said.out);
+    assert!(!said.err.contains("no providers connected"), "{}", said.err);
+    assert!(!said.err.contains("NoCredential"), "{}", said.err);
+}
+
+#[test]
+fn connect_models_refresh_model_then_a_turn_is_one_flow() {
+    let rig = Rig::new(&Behavior::Reply("pong", 0));
+    let input =
+        format!("{CONNECT_CLI}/models\n/refresh-models\n/model mockprov/mock-1\nping\n/exit\n");
+    let said = drive(&rig, &input);
+    assert!(said.out.contains("pong"), "{}", said.out);
+    assert!(
+        calls(&rig).contains("turn --model mock-1"),
+        "{}",
+        calls(&rig)
+    );
 }

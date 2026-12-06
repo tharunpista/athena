@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use super::auth_subscription::{chat_turn, Seams};
 use super::exec::{run_prepared, Target};
-use super::interactive::{run_loop, ActiveModel, Settings};
+use super::interactive::{run_loop, ActiveModel, Connect, Settings};
 use super::tests_auth_subscription::Rig;
 use crate::auth::tests_subscription::{assert_killed, entitlement, Behavior, PLANT};
 use crate::auth::{AccountId, AuthProviderId};
 use crate::cli::{ModelRef, WorkMode};
-use crate::config::Config;
+use crate::config::{Config, ProviderEntry};
 use crate::credentials::subscription as stored;
 use crate::error::AppError;
 use crate::sessions;
@@ -81,6 +81,24 @@ struct Repl {
 
 fn interactive(rig: &Rig, seams: &Seams, model: &str) -> Repl {
     let paths = rig.paths();
+    let http = crate::provider::Agents::new(5);
+    let mut providers = std::collections::BTreeMap::new();
+    providers.insert(
+        "mockprov".to_owned(),
+        ProviderEntry {
+            base_url: BASE_URL.into(),
+            device_url: None,
+            token_url: None,
+        },
+    );
+    let connect = Connect {
+        providers,
+        paths: &paths,
+        http: &http,
+        env: &|_| None,
+        session_keys: Default::default(),
+        subscription: None,
+    };
     let settings = Settings {
         root: &rig.work.0,
         mode: WorkMode::Manual,
@@ -89,7 +107,7 @@ fn interactive(rig: &Rig, seams: &Seams, model: &str) -> Repl {
         id: SESSION,
         prior: Vec::new(),
         cancel: &rig.cancel,
-        connect: None,
+        connect: Some(connect),
         model: Some(ActiveModel {
             provider: "mockprov".into(),
             model: model.into(),
@@ -155,6 +173,37 @@ fn exec_refuses_an_unentitled_model_before_any_process_and_saves_nothing() {
     assert!(out.is_empty(), "{out}");
     assert!(rig.bin.read("calls.txt").is_none(), "a child was started");
     assert!(session_text(&rig).is_none());
+}
+
+/// Refuses `exec` for a stored entitlement that `change` has made unusable, before any child starts.
+fn exec_refused_for(
+    change: impl FnOnce(&mut crate::auth::subscription::SubscriptionEntitlement),
+) -> AppError {
+    let rig = Rig::new(&Behavior::Reply("ok", 0));
+    let mut ent = entitlement();
+    change(&mut ent);
+    let ids = (
+        AuthProviderId::new("mockprov").unwrap(),
+        AccountId::new("work").unwrap(),
+    );
+    stored::save_entitlement(&rig.paths(), (&ids.0, &ids.1), &ent).unwrap();
+    let (result, out) = exec(&rig, &rig.seams(), "mock-a");
+    assert!(out.is_empty(), "{out}");
+    assert!(rig.bin.read("calls.txt").is_none(), "a child was started");
+    assert!(session_text(&rig).is_none());
+    result.unwrap_err()
+}
+
+#[test]
+fn exec_refuses_an_expired_subscription_before_any_process() {
+    let err = exec_refused_for(|ent| ent.expires_at = Some(1));
+    assert!(err.to_string().contains("expired"), "{err}");
+}
+
+#[test]
+fn exec_refuses_a_revoked_subscription_before_any_process() {
+    let err = exec_refused_for(|ent| ent.status = crate::auth::AuthStatus::Revoked);
+    assert!(err.to_string().contains("revoked"), "{err}");
 }
 
 #[test]

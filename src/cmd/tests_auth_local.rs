@@ -197,6 +197,25 @@ fn remove_deletes_the_record_and_token_and_purges_cached_models() {
 }
 
 #[test]
+fn remove_unregisters_the_endpoint_so_no_stale_url_stays_trusted() {
+    let (home, mock) = (Tmp::new("cmd-stale"), serve(Some(TOKEN)));
+    let paths = paths(&home.0);
+    let url = format!("{}/v1", mock.base);
+    run(
+        &paths,
+        &connect("vllm", Some(&url), (Some("VLLM_TOK"), false)),
+        "",
+    )
+    .0
+    .unwrap();
+    let mut providers = Default::default();
+    crate::credentials::local::merge_into(&paths, &mut providers).unwrap();
+    assert!(crate::provider::local_endpoint_flag(&url).is_some());
+    run(&paths, &remove(), "").0.unwrap();
+    assert!(crate::provider::local_endpoint_flag(&url).is_none());
+}
+
+#[test]
 fn a_failed_purge_keeps_the_record() {
     let (home, mock) = (Tmp::new("cmd"), serve(None));
     let paths = paths(&home.0);

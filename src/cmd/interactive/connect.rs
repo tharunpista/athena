@@ -1,15 +1,15 @@
 //! `/connect`: pick a provider, enter a credential, verify it live, then save it. Saving lives in
 //! `verify`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, IsTerminal, Write};
 
 use zeroize::Zeroizing;
 
 use super::{verify, ActiveModel};
-use crate::auth::policy::{self, Request, Resolved};
+use crate::auth::policy::{self, Request, Resolved, Route};
 use crate::auth::subscription::CliAdapter;
-use crate::auth::AuthProviderId;
+use crate::auth::{AuthProviderId, AuthType};
 use crate::cancel::CancelFlag;
 use crate::cli::parse_session_id;
 use crate::cmd::auth_subscription::{self, Seams};
@@ -69,20 +69,20 @@ pub(super) fn env_source(c: &Connect, name: &str) -> Option<String> {
     credentials::env_var_for(name, c.env)
 }
 
-fn status(c: &Connect, stored: &credentials::Store, name: &str) -> String {
+fn status(c: &Connect, stored: &BTreeSet<String>, name: &str) -> String {
     if c.session_keys.contains_key(name) {
         return "connected: stored".into();
     }
     match env_source(c, name) {
         Some(var) => format!("connected: env ({var})"),
-        None if stored.contains_key(name) => "connected: stored".into(),
+        None if stored.contains(name) => "connected: stored".into(),
         None => "not connected".into(),
     }
 }
 
 fn menu(
     c: &Connect,
-    stored: &credentials::Store,
+    stored: &BTreeSet<String>,
     (names, offer_subscription): (&[String], bool),
     out: &mut dyn Write,
 ) -> Result<(), AppError> {
@@ -225,14 +225,25 @@ enum Next {
     Deleted,
 }
 
+/// The fingerprint of the key the auth policy would use for `id`, when that key is an API key. A key
+/// the policy forbids is never read out, so it is never fingerprinted either.
+pub(super) fn policy_fingerprint(c: &Connect, id: &str) -> Option<String> {
+    let resolved = resolve(c, id, None).ok()?;
+    if resolved.route != Route::Credential(AuthType::ApiKey) {
+        return None;
+    }
+    let key = resolved.key?;
+    Some(verify::display_fingerprint(c.paths, key.expose()))
+}
+
 /// For an already-connected provider: its non-reversible fingerprint and the manage menu.
 fn existing(
     c: &mut Connect,
     id: &str,
-    stored: &credentials::Store,
+    stored: &BTreeSet<String>,
     (input, out, err): Io,
 ) -> Result<Next, AppError> {
-    if !c.session_keys.contains_key(id) && !stored.contains_key(id) {
+    if !c.session_keys.contains_key(id) && !stored.contains(id) {
         if env_source(c, id).is_some() {
             writeln!(
                 err,
@@ -241,17 +252,8 @@ fn existing(
         }
         return Ok(Next::Go);
     }
-    if let Some(key) = c
-        .session_keys
-        .get(id)
-        .map(SecretString::expose)
-        .or(stored.get(id).map(|k| k.as_str()))
-    {
-        writeln!(
-            out,
-            "{id} credential {}",
-            verify::display_fingerprint(c.paths, key)
-        )?;
+    if let Some(fingerprint) = policy_fingerprint(c, id) {
+        writeln!(out, "{id} credential {fingerprint}")?;
     }
     let prompt =
         "[1] Replace credential  [2] Delete credential  [3] Rotate vault key  [4] Cancel: ";
@@ -388,7 +390,7 @@ enum Pick<'a> {
 /// Menu choice to provider (and pending config entry). `None` means back to the prompt.
 fn choose<'a>(
     c: &Connect<'a>,
-    stored: &credentials::Store,
+    stored: &BTreeSet<String>,
     (input, out, err): Io,
 ) -> Result<Option<Pick<'a>>, AppError> {
     let names = provider::all_providers(&c.providers);
@@ -445,7 +447,7 @@ pub(in crate::cmd) fn run(
     (cancel, active): (&CancelFlag, Option<&ActiveModel>),
 ) -> Result<Option<String>, AppError> {
     let (input, out, err) = io;
-    let stored = match credentials::load_credentials(c.paths) {
+    let stored = match credentials::key_presence(c.paths) {
         Ok(stored) => stored,
         Err(e) => return Ok(writeln!(err, "athena: {e}").map(|()| None)?),
     };

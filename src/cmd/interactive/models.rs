@@ -6,6 +6,7 @@ use std::io::{BufRead, Write};
 use super::connect::{ask, env_source, resolve};
 use super::{ActiveModel, Connect};
 use crate::auth::policy::{self, Request, Route};
+use crate::auth::subscription::{listed_models, ADAPTERS};
 use crate::auth::{AuthProviderId, AuthType};
 use crate::cancel::CancelFlag;
 use crate::catalog::cache::{cache_path, Cache, Lookup};
@@ -69,10 +70,10 @@ fn needs_key(base_url: &str) -> bool {
 
 /// Env, stored or in-session credential, or a configured provider entry. `ATHENA_API_KEY` is not
 /// provider-specific, so it never makes every provider count as connected.
-fn is_connected(c: &Connect, stored: &credentials::Store, name: &str) -> bool {
+fn is_connected(c: &Connect, stored: &std::collections::BTreeSet<String>, name: &str) -> bool {
     c.providers.contains_key(name)
         || c.session_keys.contains_key(name)
-        || stored.contains_key(name)
+        || stored.contains(name)
         || env_source(c, name).is_some()
 }
 
@@ -80,7 +81,7 @@ fn is_connected(c: &Connect, stored: &credentials::Store, name: &str) -> bool {
 /// without a credential is reported by code and skipped.
 pub(super) fn targets(c: &Connect, err: &mut dyn Write) -> Result<Vec<Target>, AppError> {
     credentials::note_generic_key_ignored(c.env, err);
-    let stored = match credentials::load_credentials(c.paths) {
+    let stored = match credentials::key_presence(c.paths) {
         Ok(stored) => stored,
         Err(e) => return Ok(writeln!(err, "athena: {e}").map(|()| Vec::new())?),
     };
@@ -103,6 +104,10 @@ pub(super) fn targets(c: &Connect, err: &mut dyn Write) -> Result<Vec<Target>, A
                 continue;
             }
         };
+        if let Err(e) = resolved.check_destination(&name, &base_url) {
+            writeln!(err, "{name}: {e}")?;
+            continue;
+        }
         // A subscription is listed by `list_subscriptions`, not probed over HTTP.
         if resolved.route == Route::Credential(AuthType::CliSubscription) {
             continue;
@@ -231,7 +236,9 @@ fn list_subscriptions(c: &Connect, out: &mut dyn Write) -> Result<bool, AppError
             continue;
         };
         writeln!(out, "{provider} (subscription)")?;
-        writeln!(out, "  models: {}", ent.models.join(", "))?;
+        let adapters = c.subscription.map_or(&ADAPTERS[..], |seams| seams.adapters);
+        let listed = listed_models(adapters, &provider, &ent);
+        writeln!(out, "  models: {}", listed.join(", "))?;
         writeln!(out, "  subscription: use -m {provider}/<model>")?;
         any = true;
     }
@@ -311,7 +318,9 @@ pub(super) fn refresh(
         _ => return Ok(writeln!(err, "usage: /refresh-models [--probe]")?),
     };
     let targets = targets(c, err)?;
-    if targets.is_empty() {
+    // A subscription has nothing to fetch or probe: its list is the stored entitlement.
+    let subscribed = list_subscriptions(c, out)?;
+    if targets.is_empty() && !subscribed {
         return Ok(writeln!(err, "{NO_PROVIDERS}")?);
     }
     for t in &targets {

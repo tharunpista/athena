@@ -96,7 +96,8 @@ fn run_status(
 
 /// The source a request would use, from the one policy decision every path makes, and the policy
 /// note. A selected subscription outranks every key (as in exec and interactive mode); an env
-/// variable it shadows is named, never its value.
+/// variable it shadows is named, never its value. Asked as `exec -m` asks, so `ATHENA_API_KEY`
+/// is reported exactly where exec would use it.
 pub(super) fn active_source(
     name: &str,
     env: Env,
@@ -107,7 +108,7 @@ pub(super) fn active_source(
         provider: &id,
         model: None,
         requested: None,
-        generic_key: false,
+        generic_key: true,
         session_key: None,
     };
     match policy::decide(paths, env, &request) {

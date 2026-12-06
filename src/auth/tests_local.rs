@@ -10,6 +10,7 @@ use super::local::{
     default_endpoint, probe, LocalAuthMode, LocalEndpoint, LocalError, LocalRecord,
 };
 use super::oauth::mock::{Mock, Reply};
+use super::policy;
 use super::tests_subscription::Tmp;
 use super::{AccountId, AuthProviderId, AuthType};
 use crate::cancel::CancelFlag;
@@ -133,6 +134,61 @@ fn token_endpoint_fails_without_the_token_and_chats_with_it() {
         last.authorization.as_deref(),
         Some(&*format!("Bearer {TOKEN}"))
     );
+}
+
+#[test]
+fn a_local_token_reaches_only_its_own_validated_endpoint() {
+    let (home, mock, other, agents) = (
+        Tmp::new("local"),
+        serve(Some(TOKEN)),
+        serve(Some(TOKEN)),
+        Agents::new(5),
+    );
+    let paths = paths(&home.0);
+    let own = format!("{}/v1", mock.base);
+    let ep = endpoint(
+        "vllm",
+        record(&own, LocalAuthMode::BearerToken, false),
+        true,
+    );
+    stored::save(&paths, &ep).unwrap();
+
+    let id = AuthProviderId::new("vllm").unwrap();
+    let request = policy::Request {
+        provider: &id,
+        model: None,
+        requested: None,
+        generic_key: false,
+        session_key: None,
+    };
+    let no_env = |_: &str| None::<String>;
+    let resolved = policy::resolve(&paths, &no_env, &agents, &request).unwrap();
+    assert!(resolved.key.is_some());
+    resolved.check_destination("vllm", &own).unwrap();
+    resolved
+        .check_destination("vllm", &format!("{own}/"))
+        .unwrap();
+
+    // Another loopback server, even one that accepts the token, is refused before any request.
+    let foreign = format!("{}/v1", other.base);
+    let err = resolved
+        .check_destination("vllm", &foreign)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains(TOKEN) && !err.contains(&other.base), "{err}");
+    assert!(other.hits().is_empty());
+
+    // The LAN flag must match the one the endpoint was validated with.
+    let widened = policy::Resolved {
+        route: policy::Route::Credential(AuthType::LocalEndpoint),
+        key: None,
+        endpoint: Some(policy::BoundEndpoint {
+            base_url: own.clone(),
+            allow_non_loopback: true,
+        }),
+        fallback: Vec::new(),
+    };
+    assert!(widened.check_destination("vllm", &own).is_err());
 }
 
 #[test]

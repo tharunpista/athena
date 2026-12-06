@@ -29,6 +29,7 @@ pub(crate) static MOCK: CliAdapter = CliAdapter {
     model_flag: Some("--model"),
     signin: Some("mockcli login"),
     models: &["mock-*", "exact-model"],
+    known: &["mock-a", "mock-large"],
 };
 
 /// A temp directory removed on drop.
@@ -200,6 +201,22 @@ fn entitlement_allows_listed_models_and_prefixes_only() {
             "{bad:?}"
         );
     }
+}
+
+#[test]
+fn listings_show_concrete_names_only_and_never_a_pattern() {
+    // Arrange: MOCK covers `mock-*` (known: mock-a, mock-large) and the exact `exact-model`.
+    let ent = entitlement();
+    let id = AuthProviderId::new("mockprov").unwrap();
+    // Act
+    let listed = super::subscription::listed_models(std::slice::from_ref(&MOCK), &id, &ent);
+    // Assert
+    assert_eq!(listed, ["mock-a", "mock-large", "exact-model"]);
+    assert!(listed.iter().all(|m| !m.contains('*')), "{listed:?}");
+    let none = AuthProviderId::new("unknownprov").unwrap();
+    assert!(
+        super::subscription::listed_models(std::slice::from_ref(&MOCK), &none, &ent).is_empty()
+    );
 }
 
 #[test]

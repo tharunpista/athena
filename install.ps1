@@ -114,8 +114,11 @@ Ensure-Source
 
 Say '== 4/4 building athena (a few minutes the first time)'
 Set-Location -LiteralPath $Src
+Add-CargoToSession
 $buildLog = Join-Path $env:TEMP 'athena-build.log'
-cargo build --release --locked 2>&1 | Tee-Object -FilePath $buildLog
+# cmd does the redirect: Windows PowerShell 5.1 turns cargo's stderr progress lines into terminating
+# errors under $ErrorActionPreference = 'Stop', so the output must not pass through a PowerShell pipe.
+cmd /c "cargo build --release --locked > `"$buildLog`" 2>&1"
 if ($LASTEXITCODE -ne 0) {
     # Windows Application Control / Smart App Control can refuse the build scripts Cargo runs.
     if (Select-String -Path $buildLog -Pattern 'os error 4551|Application Control policy' -Quiet) {
@@ -129,7 +132,8 @@ This is a security setting on this computer, not a bug in athena. Options:
 The full build log is at: $buildLog
 "@
     }
-    throw "cargo build failed with exit code $LASTEXITCODE. The build log is at: $buildLog"
+    $tail = (Get-Content -LiteralPath $buildLog -Tail 25) -join "`n"
+    throw "cargo build failed with exit code $LASTEXITCODE. The build log is at: $buildLog`n$tail"
 }
 
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }

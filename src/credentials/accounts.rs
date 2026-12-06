@@ -389,22 +389,41 @@ pub(super) fn key_status(
         .then(|| check_usable(map, &meta_key(provider, &account), now))
 }
 
-/// The usable key per provider, as `resolve_selected` answers for it; see `load_credentials`.
-pub(super) fn effective_keys(map: &Store, now: u64) -> Store {
-    let providers: BTreeSet<&str> = map
-        .keys()
+/// Every provider name the vault mentions, by its selection entry or its default-account entry.
+fn provider_names(map: &Store) -> BTreeSet<&str> {
+    map.keys()
         .filter_map(|name| {
             name.strip_prefix(SELECT_PREFIX)
                 .or_else(|| (!is_account_entry(name)).then_some(name.as_str()))
         })
-        .collect();
-    providers
+        .collect()
+}
+
+/// The usable key per provider, as `resolve_selected` answers for it; see `load_credentials`.
+#[cfg(test)]
+pub(super) fn effective_keys(map: &Store, now: u64) -> Store {
+    provider_names(map)
         .into_iter()
         .filter_map(|name| {
             let id = AuthProviderId::new(name).ok()?;
             let key = resolve_selected(map, &id, now).ok()??;
             Some((name.to_owned(), Zeroizing::new(key.expose().to_owned())))
         })
+        .collect()
+}
+
+/// The providers whose selected account holds a usable key at `now`. Metadata only: no key value
+/// is copied, so a menu can list connections without holding any secret.
+pub(super) fn key_providers(map: &Store, now: u64) -> BTreeSet<String> {
+    provider_names(map)
+        .into_iter()
+        .filter(|name| {
+            AuthProviderId::new(name)
+                .ok()
+                .and_then(|id| key_status(map, &id, now))
+                .is_some_and(|status| status.is_ok())
+        })
+        .map(str::to_owned)
         .collect()
 }
 

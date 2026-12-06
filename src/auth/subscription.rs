@@ -67,6 +67,10 @@ pub struct CliAdapter {
     pub signin: Option<&'static str>,
     /// Models a fresh connection is entitled to: exact names, or a prefix ending in `*`.
     pub models: &'static [&'static str],
+    /// Concrete model names this CLI is known to accept. Listings show only these (and exact
+    /// entitlement names), never a pattern. shortcut: a CLI with no verified names lists none and
+    /// the user types an exact name, to be upgraded once its names are checked.
+    pub known: &'static [&'static str],
 }
 
 pub static ADAPTERS: [CliAdapter; 3] = [
@@ -78,6 +82,12 @@ pub static ADAPTERS: [CliAdapter; 3] = [
         model_flag: Some("--model"),
         signin: Some("claude auth login --claudeai"),
         models: &["claude-*"],
+        known: &[
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ],
     },
     CliAdapter {
         provider: "openai",
@@ -93,6 +103,7 @@ pub static ADAPTERS: [CliAdapter; 3] = [
         model_flag: Some("-m"),
         signin: Some("codex login"),
         models: &["gpt-*", "o3*", "o4*", "codex-*"],
+        known: &[],
     },
     CliAdapter {
         provider: "gemini",
@@ -102,6 +113,7 @@ pub static ADAPTERS: [CliAdapter; 3] = [
         model_flag: Some("-m"),
         signin: None,
         models: &["gemini-*"],
+        known: &[],
     },
 ];
 
@@ -139,6 +151,35 @@ fn allows(pattern: &str, model: &str) -> bool {
     pattern
         .strip_suffix('*')
         .map_or(pattern == model, |prefix| model.starts_with(prefix))
+}
+
+/// The names a user may select for this subscription: exact entitlement names, and the CLI's known
+/// concrete names that an entitlement pattern covers. A pattern itself is never listed.
+pub fn listed_models(
+    adapters: &[CliAdapter],
+    provider: &AuthProviderId,
+    ent: &SubscriptionEntitlement,
+) -> Vec<String> {
+    let Some(adapter) = adapters.iter().find(|a| a.provider == provider.as_str()) else {
+        return Vec::new();
+    };
+    let mut listed: Vec<String> = Vec::new();
+    for pattern in &ent.models {
+        if !pattern.ends_with('*') {
+            push_unique(&mut listed, pattern);
+            continue;
+        }
+        for known in adapter.known.iter().filter(|k| allows(pattern, k)) {
+            push_unique(&mut listed, known);
+        }
+    }
+    listed
+}
+
+fn push_unique(listed: &mut Vec<String>, name: &str) {
+    if !listed.iter().any(|m| m == name) {
+        listed.push(name.to_owned());
+    }
 }
 
 impl SubscriptionEntitlement {

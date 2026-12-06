@@ -237,7 +237,9 @@ pub fn evaluate(
     if let Some(error) = first_refusal {
         return Err(error.clone());
     }
-    if !cloud && permitted.contains(&AuthType::LocalEndpoint) && !c.any_present() {
+    // Only a registered local runtime may run with no credential; an unknown id never does.
+    let runtime = provider::is_local_runtime(provider.as_str());
+    if !cloud && runtime && permitted.contains(&AuthType::LocalEndpoint) && !c.any_present() {
         return Ok(Route::Unauthenticated);
     }
     match BASELINE
@@ -271,6 +273,8 @@ pub struct Decision {
     pub env_var: Option<String>,
     /// Credential types that exist for the provider and were not used.
     pub ignored: Vec<AuthType>,
+    /// Refused methods a preferred policy passed over to reach `route`, with the reason.
+    pub fallback: Vec<(AuthType, AuthError)>,
 }
 
 /// A refusal: a typed policy or credential error, or an I/O failure while reading the vault.
@@ -440,18 +444,94 @@ pub fn decide(paths: &AppPaths, env: Env, req: &Request) -> Result<Decision, Ref
         .copied()
         .collect();
     let env_var = env_var.filter(|_| route == Route::Credential(AuthType::ApiKey));
+    let fallback = fallbacks(&mode, &candidates, route);
     Ok(Decision {
         route,
         mode,
         env_var,
         ignored,
+        fallback,
     })
+}
+
+/// The refused methods a preferred policy passed over on the way to `route`. Other modes never
+/// fall back, so they always get none.
+fn fallbacks(mode: &AuthMode, c: &Candidates, route: Route) -> Vec<(AuthType, AuthError)> {
+    if !matches!(mode, AuthMode::PreferredWithAllowedSet { .. }) {
+        return Vec::new();
+    }
+    let chosen = match route {
+        Route::Credential(method) => Some(method),
+        Route::Unauthenticated => None,
+    };
+    mode.ordered()
+        .into_iter()
+        .take_while(|m| Some(*m) != chosen)
+        .filter_map(|m| match c.slot(m) {
+            Some(Err(error)) => Some((m, error.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The validated URL of a selected local endpoint, and its LAN flag: the only destination its
+/// token may reach.
+#[derive(Debug)]
+pub struct BoundEndpoint {
+    pub base_url: String,
+    pub allow_non_loopback: bool,
 }
 
 /// The decision and, for the selected method only, its key. Nothing else is read or refreshed.
 pub struct Resolved {
     pub route: Route,
     pub key: Option<SecretString>,
+    /// Set for a local-endpoint route, the one whose token `key` is.
+    pub endpoint: Option<BoundEndpoint>,
+    /// Refused methods a preferred policy skipped to reach `route`; see `fallback_notices`.
+    pub fallback: Vec<(AuthType, AuthError)>,
+}
+
+impl Resolved {
+    /// One line per skipped method: its reason and the method used instead. Names no secret.
+    pub fn fallback_notices(&self) -> Vec<String> {
+        let chosen = match self.route {
+            Route::Credential(method) => method.as_str(),
+            Route::Unauthenticated => "no credential",
+        };
+        self.fallback
+            .iter()
+            .map(|(method, error)| {
+                format!(
+                    "athena: {} is unusable ({error}); using {chosen}, which the policy allows",
+                    method.as_str()
+                )
+            })
+            .collect()
+    }
+
+    /// Refuses a request whose URL is not the endpoint this decision's token was read for. A
+    /// different URL, or one the transport would not check as that endpoint, is never contacted.
+    /// Other routes have no token bound to a URL, so any URL passes.
+    pub fn check_destination(&self, provider: &str, base_url: &str) -> Result<(), AppError> {
+        if self.route != Route::Credential(AuthType::LocalEndpoint) {
+            return Ok(());
+        }
+        let refused = || {
+            AppError::Config(format!(
+                "the connected local endpoint for `{provider}` does not match this request's URL: \
+                 reconnect it with `athena auth local`"
+            ))
+        };
+        let bound = self.endpoint.as_ref().ok_or_else(refused)?;
+        let same_url = base_url.trim_end_matches('/') == bound.base_url.trim_end_matches('/');
+        let same_policy = provider::local_endpoint_flag(base_url) == Some(bound.allow_non_loopback);
+        if same_url && same_policy {
+            Ok(())
+        } else {
+            Err(refused())
+        }
+    }
 }
 
 /// `decide`, then the secret of the chosen method alone: the OAuth session is refreshed only when
@@ -462,8 +542,10 @@ pub fn resolve(
     agents: &Agents,
     req: &Request,
 ) -> Result<Resolved, AppError> {
-    let route = decide(paths, env, req)?.route;
+    let decision = decide(paths, env, req)?;
+    let (route, fallback) = (decision.route, decision.fallback);
     let provider = req.provider;
+    let mut endpoint = None;
     let key = match route {
         Route::Credential(AuthType::ApiKey) => {
             let found = match req.session_key {
@@ -487,12 +569,23 @@ pub fn resolve(
             Some(session_bearer(&ctx, provider)?.ok_or(AuthError::MissingCredential)?)
         }
         Route::Credential(AuthType::LocalEndpoint) => {
-            credentials::local::selected(paths, provider)?
-                .ok_or(AuthError::MissingCredential)?
-                .token()
-                .map(|t| SecretString::new(String::clone(t)))
+            // The endpoint was validated when it was loaded (`LocalEndpoint::new`), so its URL and
+            // token come from one checked record.
+            let found = credentials::local::selected(paths, provider)?
+                .ok_or(AuthError::MissingCredential)?;
+            let record = found.record();
+            endpoint = Some(BoundEndpoint {
+                base_url: record.base_url.clone(),
+                allow_non_loopback: record.allow_non_loopback,
+            });
+            found.token().map(|t| SecretString::new(String::clone(t)))
         }
         Route::Credential(AuthType::CliSubscription) | Route::Unauthenticated => None,
     };
-    Ok(Resolved { route, key })
+    Ok(Resolved {
+        route,
+        key,
+        endpoint,
+        fallback,
+    })
 }

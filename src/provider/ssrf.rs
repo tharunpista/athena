@@ -322,6 +322,14 @@ pub fn register_local_endpoint(url: &str, allow_non_loopback: bool) {
     }
 }
 
+/// Forgets a removed endpoint's origin, so its URL no longer matches a local route.
+pub fn unregister_local_endpoint(url: &str) {
+    if let Some(key) = origin_key(url) {
+        let mut map = LOCAL_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&key);
+    }
+}
+
 /// `Some(allow_non_loopback)` when `url` points at a connected local endpoint.
 pub fn local_endpoint_flag(url: &str) -> Option<bool> {
     let key = origin_key(url)?;

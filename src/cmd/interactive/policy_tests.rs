@@ -31,6 +31,7 @@ static CLI: CliAdapter = CliAdapter {
     model_flag: Some("--model"),
     signin: Some("mockcli login"),
     models: &["mock-*"],
+    known: &["mock-a"],
 };
 
 /// A home with a chat mock (the "env-key" server) and a mock official CLI. Provider `ollama`.
@@ -182,6 +183,88 @@ fn refused(result: Result<(), AppError>) -> String {
         );
     }
     text
+}
+
+/// The token is bound to the endpoint it was validated for. A model URL that is another loopback
+/// server is refused by `turn_key`, and that server is never contacted.
+#[test]
+fn a_local_token_is_refused_for_a_model_url_other_than_its_endpoint() {
+    use crate::auth::local::LocalAuthMode;
+    use crate::auth::tests_local::{endpoint, record, TOKEN};
+    let fx = Fx::new();
+    let paths = fx.paths();
+    let other = Mock::start(&MODELS);
+    let bound = fx.chat.base.clone();
+    let ep = endpoint(
+        "ollama",
+        record(&bound, LocalAuthMode::BearerToken, false),
+        true,
+    );
+    crate::credentials::local::save(&paths, &ep).unwrap();
+    let env = env_with(false);
+    let connect = Connect {
+        providers: BTreeMap::new(),
+        paths: &paths,
+        http: &fx.http,
+        env: &env,
+        session_keys: BTreeMap::new(),
+        subscription: None,
+    };
+
+    let mut active = fx.active();
+    active.base_url = other.base.clone();
+    let err = match turn_key(Some(&connect), &active) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("a URL other than the endpoint must be refused"),
+    };
+    assert!(
+        !err.contains(TOKEN) && !err.contains(&other.base) && !err.contains(&bound),
+        "{err}"
+    );
+    assert!(other.heads().is_empty());
+    assert!(fx.chat.heads().is_empty());
+
+    // The same turn against the bound endpoint carries the token to that endpoint.
+    active.base_url = bound;
+    let resolved = turn_key(Some(&connect), &active).unwrap();
+    assert_eq!(resolved.route, Route::Credential(AuthType::LocalEndpoint));
+    assert_eq!(resolved.key.unwrap().expose(), TOKEN);
+}
+
+/// A stored key the policy forbids is neither listed as connected nor fingerprinted by `/connect`,
+/// and its value never reaches the menu's output.
+#[test]
+fn a_policy_forbidden_stored_key_is_not_listed_or_fingerprinted() {
+    const STORED: &str = "CHUNK11-FIX2-SECRET-0003";
+    let fx = Fx::new();
+    let paths = fx.paths();
+    let key = crate::config::SecretString::new(STORED.to_owned());
+    crate::credentials::save_credential_for(&paths, &provider_id(), &key).unwrap();
+    let env = env_with(false);
+    let connect = Connect {
+        providers: BTreeMap::new(),
+        paths: &paths,
+        http: &fx.http,
+        env: &env,
+        session_keys: BTreeMap::new(),
+        subscription: None,
+    };
+
+    // Under oauth_only the stored API key is forbidden: no fingerprint, no connected target.
+    fx.mode(&AuthMode::OAuthOnly);
+    assert_eq!(
+        crate::cmd::interactive::connect::policy_fingerprint(&connect, "ollama"),
+        None
+    );
+    let mut err = Vec::new();
+    let targets = crate::cmd::interactive::models::targets(&connect, &mut err).unwrap();
+    assert!(targets.iter().all(|t| t.provider != "ollama"));
+    assert!(!String::from_utf8_lossy(&err).contains(STORED));
+
+    // Control: with the key allowed, the same entry is fingerprinted, and the value is not shown.
+    fx.mode(&AuthMode::AnyConfigured);
+    let shown = crate::cmd::interactive::connect::policy_fingerprint(&connect, "ollama");
+    assert!(shown.is_some_and(|fp| !fp.contains(STORED)));
 }
 
 fn bearer_of_last_request(fx: &Fx) -> String {
@@ -582,4 +665,14 @@ fn a_corrupt_policy_entry_fails_closed_and_nothing_leaks_into_the_error() {
     let text = refused(chat(&fx, true));
     assert!(text.contains("athena auth policy reset ollama"), "{text}");
     assert_eq!(fx.requests(), 0);
+}
+
+#[test]
+fn a_turn_without_a_credential_store_is_refused() {
+    let active = ActiveModel {
+        provider: "ollama".into(),
+        model: "m".into(),
+        base_url: "http://127.0.0.1:1/v1".into(),
+    };
+    assert!(matches!(turn_key(None, &active), Err(AppError::Config(_))));
 }

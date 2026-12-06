@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use super::accounts::{clear_selection, mutate, select_key, selected_account};
 use super::{load_all, Store};
-use crate::auth::local::{LocalEndpoint, LocalRecord};
+use crate::auth::local::{LocalEndpoint, LocalError, LocalRecord};
 use crate::auth::{AccountId, AuthError, AuthProviderId};
 use crate::config::{AppPaths, ProviderEntry};
 use crate::error::AppError;
@@ -63,6 +63,27 @@ pub(crate) fn save_raw_for_test(paths: &AppPaths, endpoint: &LocalEndpoint, reco
         None,
     )
     .unwrap();
+}
+
+/// The selected account's record, checked against the endpoint policy and registered with the
+/// transport, without copying its token: the provider table needs only the URL. A request still
+/// loads and checks the token through `selected`.
+fn record_in(
+    map: &Store,
+    provider: &AuthProviderId,
+    account: &AccountId,
+) -> Result<Option<LocalRecord>, AppError> {
+    let Some(json) = map.get(&entry(META_PREFIX, provider, account)) else {
+        return Ok(None);
+    };
+    let record = parse(json)?;
+    if provider::is_cloud_provider(provider.as_str()) {
+        return Err(LocalError::CloudProvider.into());
+    }
+    provider::validate_local_endpoint_url(&record.base_url, record.allow_non_loopback)
+        .map_err(LocalError::UrlRefused)?;
+    provider::register_local_endpoint(&record.base_url, record.allow_non_loopback);
+    Ok(Some(record))
 }
 
 fn endpoint_in(
@@ -120,12 +141,18 @@ pub fn list(paths: &AppPaths) -> Result<Vec<(AuthProviderId, AccountId, LocalRec
         .collect())
 }
 
-/// Deletes the record and its token, and the selection when it pointed at this account.
+/// Deletes the record and its token, and the selection when it pointed at this account. The removed
+/// URL leaves the transport registry; what remains is registered again, since an origin may be
+/// shared by another endpoint.
 pub fn remove(
     paths: &AppPaths,
     provider: &AuthProviderId,
     account: &AccountId,
 ) -> Result<(), AppError> {
+    let removed = load_all(paths)?
+        .get(&entry(META_PREFIX, provider, account))
+        .and_then(|json| parse(json).ok())
+        .map(|record| record.base_url);
     mutate(paths, |map| {
         map.remove(&entry(META_PREFIX, provider, account))
             .ok_or(AuthError::AccountNotFound)?;
@@ -134,7 +161,14 @@ pub fn remove(
             clear_selection(map, provider.as_str());
         }
         Ok(())
-    })
+    })?;
+    if let Some(url) = removed {
+        provider::unregister_local_endpoint(&url);
+    }
+    for (_, _, record) in list(paths)? {
+        provider::register_local_endpoint(&record.base_url, record.allow_non_loopback);
+    }
+    Ok(())
 }
 
 /// Makes each provider's selected endpoint the provider's `base_url`, so every command that
@@ -150,13 +184,13 @@ pub fn merge_into(
         .filter_map(|key| split(key.strip_prefix(META_PREFIX)?).map(|(p, _)| p))
         .collect();
     for provider in names {
-        let Some(found) = endpoint_in(&map, &provider, &selected_account(&map, &provider))? else {
+        let Some(record) = record_in(&map, &provider, &selected_account(&map, &provider))? else {
             continue;
         };
         providers.insert(
             provider.to_string(),
             ProviderEntry {
-                base_url: found.record().base_url.clone(),
+                base_url: record.base_url,
                 device_url: None,
                 token_url: None,
             },

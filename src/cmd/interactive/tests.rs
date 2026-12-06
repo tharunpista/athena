@@ -1,9 +1,11 @@
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 
 use super::*;
+use crate::config::{AppPaths, ProviderEntry};
+use crate::provider;
 use crate::sessions;
 use crate::tools;
 
@@ -17,9 +19,55 @@ fn text_turn(text: &str) -> ChatTurn {
 
 fn test_model() -> ActiveModel {
     ActiveModel {
-        provider: "test".into(),
+        provider: "ollama".into(),
         model: "m".into(),
         base_url: "http://127.0.0.1:1/v1".into(),
+    }
+}
+
+fn no_env(_: &str) -> Option<String> {
+    None
+}
+
+/// A real credential store over `dir` with no stored key: `ollama` resolves to its unauthenticated
+/// local route, so scripted chat runs through the policy path without a network.
+struct Rig {
+    paths: AppPaths,
+    http: provider::Agents,
+    env: fn(&str) -> Option<String>,
+}
+
+impl Rig {
+    fn new(dir: &std::path::Path) -> Self {
+        Self {
+            paths: AppPaths {
+                athena_home: dir.to_path_buf(),
+                config_file: dir.join("config.toml"),
+                sessions_dir: dir.join("s"),
+            },
+            http: provider::Agents::new(5),
+            env: no_env,
+        }
+    }
+
+    fn connect(&self) -> Connect<'_> {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "ollama".to_owned(),
+            ProviderEntry {
+                base_url: "http://127.0.0.1:1/v1".to_owned(),
+                device_url: None,
+                token_url: None,
+            },
+        );
+        Connect {
+            providers,
+            paths: &self.paths,
+            http: &self.http,
+            env: &self.env,
+            session_keys: BTreeMap::new(),
+            subscription: None,
+        }
     }
 }
 
@@ -43,6 +91,7 @@ fn stored_credentials(home: &std::path::Path) -> Option<String> {
 
 struct Fixture {
     dir: PathBuf,
+    rig: Rig,
 }
 
 impl Fixture {
@@ -52,7 +101,8 @@ impl Fixture {
         let dir =
             std::env::temp_dir().join(format!("athena-int-{}-{n}-{label}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        Self { dir }
+        let rig = Rig::new(&dir);
+        Self { dir, rig }
     }
     fn saved(&self) -> Vec<Value> {
         sessions::load_session(&self.dir, "s1").unwrap_or_default()
@@ -85,7 +135,7 @@ fn drive(input: &str, turns: Vec<Result<ChatTurn, AppError>>, mode: WorkMode) ->
         id: "s1",
         prior: Vec::new(),
         cancel: &CancelFlag::new(),
-        connect: None,
+        connect: Some(fx.rig.connect()),
         model: Some(test_model()),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -280,6 +330,8 @@ fn broken_pipe_ends_the_loop_with_that_error() {
 fn manual_approval_reads_the_shared_reader() {
     let fx = Fixture::new("approval");
     let root = fx.dir.canonicalize().unwrap();
+    // The credential home is protected from tool writes, so it must not be the work root.
+    let home_rig = Rig::new(&fx.dir.join("home"));
     let settings = Settings {
         root: &root,
         mode: WorkMode::Manual,
@@ -288,7 +340,7 @@ fn manual_approval_reads_the_shared_reader() {
         id: "s1",
         prior: Vec::new(),
         cancel: &CancelFlag::new(),
-        connect: None,
+        connect: Some(home_rig.connect()),
         model: Some(test_model()),
     };
     let script = RefCell::new(VecDeque::from(tool_then_text(
@@ -321,7 +373,7 @@ fn stream_then_fail(streamed: &str, fail: fn() -> AppError) -> Out {
         id: "s1",
         prior: Vec::new(),
         cancel: &CancelFlag::new(),
-        connect: None,
+        connect: Some(fx.rig.connect()),
         model: Some(test_model()),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -415,7 +467,7 @@ fn pre_cancelled_loop_reads_no_input_and_makes_no_model_call() {
         id: "s1",
         prior: Vec::new(),
         cancel: &cancel,
-        connect: None,
+        connect: Some(fx.rig.connect()),
         model: Some(test_model()),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -454,7 +506,7 @@ fn cancel_during_a_blocking_read_stops_before_the_turn_and_keeps_the_saved_trans
         id: "s1",
         prior: Vec::new(),
         cancel: &cancel,
-        connect: None,
+        connect: Some(fx.rig.connect()),
         model: Some(test_model()),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -494,7 +546,7 @@ fn cancel_while_the_reader_is_blocked_returns_cancelled_within_a_second() {
         id: "s1",
         prior: Vec::new(),
         cancel: &cancel,
-        connect: None,
+        connect: Some(fx.rig.connect()),
         model: Some(test_model()),
     };
     // Nothing ever answers the read request: the reader blocks like an idle terminal.
@@ -794,7 +846,8 @@ mod connect_tests {
             2
         );
         assert!(r.stdout.contains("[13] ollama (connected: stored)"));
-        assert!(r.stdout.contains("ollama credential fp-"), "{}", r.stdout);
+        // ollama's default policy is local_only, which forbids a stored API key: no fingerprint.
+        assert!(!r.stdout.contains("ollama credential fp-"), "{}", r.stdout);
         assert!(r.creds().unwrap().contains("sk-two"));
         assert!(!r.stdout.contains("sk-") && !r.stderr.contains("sk-"));
         assert!(r.stdout.trim_end().ends_with("s1"), "{}", r.stdout);

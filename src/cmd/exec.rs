@@ -144,7 +144,9 @@ pub(super) fn resolve_target(cli: &Cli, max_turns: Option<u32>) -> Result<Target
     let agents = provider::Agents::new(config.timeout_secs);
     // The policy decides before any credential is read; a subscription has no key at all.
     let ids = (&*model.provider, &*model.model);
-    let Resolved { route, key } = credential_for(ids, (&paths, &process_env), &agents)?;
+    let resolved = credential_for(ids, (&paths, &process_env), &agents)?;
+    resolved.check_destination(&model.provider, &base_url)?;
+    let Resolved { route, key, .. } = resolved;
     let subscribed = route == Route::Credential(AuthType::CliSubscription);
     check_credential(&model.provider, &base_url, key.is_some() || subscribed)?;
     Ok(Target {
@@ -206,6 +208,9 @@ fn model_request(
     let (model, cancel) = (&target.model, seams.cancel);
     let ids = (&*model.provider, &*model.model);
     let resolved = credential_for(ids, (&target.paths, &process_env), http)?;
+    for line in resolved.fallback_notices() {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
     if resolved.route == Route::Credential(AuthType::CliSubscription) {
         let turn = auth_subscription::chat_turn(&target.paths, seams, ids, messages, on_delta)?;
         return turn.ok_or_else(|| {
@@ -215,6 +220,7 @@ fn model_request(
             ))
         });
     }
+    resolved.check_destination(&model.provider, &target.base_url)?;
     broker.sync(&model.provider, resolved.key.as_ref());
     let auth = broker.authorize_if_present(&model.provider, "chat")?;
     let send = |relay: &mut dyn FnMut(&str) -> Result<(), AppError>| {
@@ -229,7 +235,8 @@ fn model_request(
             relay,
         )
     };
-    let id = (&*model.provider, &*target.base_url, target.key.as_ref());
+    // The verdict is recorded under the credential this request actually sends, not the startup one.
+    let id = (&*model.provider, &*target.base_url, resolved.key.as_ref());
     scan::chat_recorded(&target.paths.athena_home, id, &model.model, on_delta, send)
 }
 
