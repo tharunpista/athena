@@ -114,8 +114,23 @@ Ensure-Source
 
 Say '== 4/4 building athena (a few minutes the first time)'
 Set-Location -LiteralPath $Src
-cargo build --release --locked
-if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+$buildLog = Join-Path $env:TEMP 'athena-build.log'
+cargo build --release --locked 2>&1 | Tee-Object -FilePath $buildLog
+if ($LASTEXITCODE -ne 0) {
+    # Windows Application Control / Smart App Control can refuse the build scripts Cargo runs.
+    if (Select-String -Path $buildLog -Pattern 'os error 4551|Application Control policy' -Quiet) {
+        throw @"
+Windows blocked the build scripts Cargo runs (Application Control / Smart App Control).
+This is a security setting on this computer, not a bug in athena. Options:
+  1. Ask your IT administrator to allow the folder: $Src
+     (or allow Cargo's build scripts), then run this installer again.
+  2. On a personal Windows 11 PC, check Windows Security > App & browser control >
+     Smart App Control. Changing it is your decision and affects the whole system.
+The full build log is at: $buildLog
+"@
+    }
+    throw "cargo build failed with exit code $LASTEXITCODE. The build log is at: $buildLog"
+}
 
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null

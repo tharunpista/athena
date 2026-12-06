@@ -69,6 +69,14 @@ powershell -ExecutionPolicy Bypass -File install.ps1   # Windows
 
 The installer uses the checkout you are in instead of downloading the source.
 
+### Troubleshooting the install (Windows)
+
+If the installer stops with *"An Application Control policy has blocked this file (os error 4551)"*,
+Windows is refusing to run the build scripts Cargo compiles. That is a security setting on your
+computer. Ask your IT administrator to allow the source folder shown in the message, or on a personal
+PC check Windows Security > App & browser control > Smart App Control. The build log is in your temp
+folder as `athena-build.log`.
+
 ## 2. Give it your key
 
 Pick one. Each stores the key encrypted on your machine.
