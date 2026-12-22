@@ -124,6 +124,9 @@ fn answer(head: &str) -> (&'static str, &'static str, &'static str) {
     }
 }
 
+/// The clock for a connection runs while a debug build starts, which can be slow on a busy machine.
+const CONNECT_WAIT: Duration = Duration::from_secs(30);
+
 /// Serves up to `expected` connections and returns each request head, lowercased. Stops early when
 /// no connection arrives within `wait`, so a request that should not happen is seen as missing.
 fn endpoint(expected: usize, wait: Duration) -> (u16, JoinHandle<Vec<String>>) {
@@ -173,7 +176,7 @@ fn connect_endpoint(sb: &Sandbox, port: u16) {
 #[test]
 fn models_lists_through_the_endpoint_with_its_stored_token() {
     // One probe from the connect, then the live listing.
-    let (port, server) = endpoint(2, Duration::from_secs(5));
+    let (port, server) = endpoint(2, CONNECT_WAIT);
     let sb = Sandbox::new("models");
     connect_endpoint(&sb, port);
 
@@ -189,7 +192,7 @@ fn models_lists_through_the_endpoint_with_its_stored_token() {
 
 #[test]
 fn exec_sends_its_chat_request_with_the_endpoint_token() {
-    let (port, server) = endpoint(2, Duration::from_secs(5));
+    let (port, server) = endpoint(2, CONNECT_WAIT);
     let sb = Sandbox::new("exec");
     connect_endpoint(&sb, port);
 
@@ -210,7 +213,7 @@ fn exec_sends_its_chat_request_with_the_endpoint_token() {
 #[test]
 fn exec_under_oauth_only_never_reaches_the_endpoint() {
     // The connect probe is the only request allowed; a refused exec must not connect at all.
-    let (port, server) = endpoint(2, Duration::from_secs(3));
+    let (port, server) = endpoint(2, CONNECT_WAIT);
     let sb = Sandbox::new("policy");
     connect_endpoint(&sb, port);
     let set = sb.run(&["auth", "policy", "set", "ollama", "oauth_only"], "");
@@ -221,10 +224,13 @@ fn exec_under_oauth_only_never_reaches_the_endpoint() {
     assert!(!text(&out.stdout).contains("hello"));
     assert_no_token(&out);
 
+    // The server is still listening, so the next request it sees is this one unless exec sent one.
+    let mut last = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    last.write_all(b"GET /sentinel HTTP/1.1\r\n\r\n").unwrap();
     let heads = server.join().unwrap();
-    assert_eq!(
-        heads.len(),
-        1,
+    assert_eq!(heads.len(), 2, "{heads:?}");
+    assert!(
+        heads[1].starts_with("get /sentinel "),
         "only the connect probe may connect: {heads:?}"
     );
 }

@@ -1,5 +1,6 @@
 //! `athena exec`: one request through the agent loop, headless.
 
+use std::cell::{Cell, OnceCell};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -14,14 +15,20 @@ use crate::cancel::{self, CancelFlag};
 use crate::catalog::scan;
 use crate::cli::{Cli, ModelRef, TerminalCaps};
 use crate::config::{process_env, AppPaths, Config, Env};
+use crate::context;
 use crate::credentials;
 use crate::error::AppError;
+use crate::prompt;
 use crate::provider;
-use crate::scanner;
+use crate::scanner::{self, ScanError};
 use crate::sessions;
 use crate::tools::{self, ToolCtx};
 
 const MAX_STDIN_PROMPT: u64 = 1024 * 1024;
+
+/// Said when a turn fails after tools ran and none of it can be kept.
+pub(super) const NOTHING_SAVED: &str = "athena: the turn failed and nothing from it was saved; \
+    tools had already run, so any changes already made to files remain";
 
 fn read_prompt(prompt: Option<&str>, caps: TerminalCaps) -> Result<String, AppError> {
     let text = match prompt {
@@ -169,7 +176,7 @@ pub fn run(
     let prompt = read_prompt(prompt, caps)?;
     let session = open_session(cli.resume.as_deref(), &target.paths.sessions_dir)?;
     let cancel = CancelFlag::new();
-    cancel::install(&cancel);
+    cancel::install_with(&cancel, || std::process::exit(130));
     let search_path = std::env::var_os("PATH").unwrap_or_default();
     let seams = Seams::official((&target.cwd, &search_path), &cancel);
     let mut stdout = std::io::stdout().lock();
@@ -177,7 +184,8 @@ pub fn run(
 }
 
 /// Everything `run` does once the target, prompt and session are known: the agent loop, then the
-/// transcript save. Output goes to `stdout`; a subscription turn runs through `seams`.
+/// transcript save, which also keeps the completed steps of a failed run. Output goes to
+/// `stdout`; a subscription turn runs through `seams`.
 pub(super) fn run_prepared(
     target: &Target,
     prompt: &str,
@@ -187,12 +195,28 @@ pub(super) fn run_prepared(
 ) -> Result<(), AppError> {
     let (session_id, outcome) = run_agent(target, prompt, json, session, (stdout, seams))?;
     // Progress is saved first, so a run that hit the turn limit keeps its completed turns.
-    sessions::save_session(&target.paths.sessions_dir, &session_id, &outcome.messages)?;
+    let saved = sessions::save_session(&target.paths.sessions_dir, &session_id, &outcome.messages);
+    if let Some(error) = outcome.failure {
+        // The run's own error decides the exit code; a failed save is reported beside it.
+        let _ = match saved {
+            Ok(()) => writeln!(
+                std::io::stderr(),
+                "athena: the turn failed; completed steps were saved to session {session_id}, \
+                 except any step containing a blocked secret"
+            ),
+            Err(e) => writeln!(std::io::stderr(), "athena: progress not saved: {e}"),
+        };
+        return Err(error);
+    }
+    saved?;
     if outcome.exhausted {
         return Err(AppError::ExhaustedTurns);
     }
     Ok(())
 }
+
+/// Puts the system message in front of a request; `false` is the route that sends no tools.
+type WithSystem<'a> = &'a dyn Fn(&Value, bool) -> Result<Value, ScanError>;
 
 /// One chat request for the run. The broker mints the lease after the policy decision and checks it
 /// is still live before anything is sent; a CLI route runs only with a delegation lease.
@@ -200,7 +224,7 @@ fn model_request(
     broker: &CredentialBroker,
     http: &provider::Agents,
     target: &Target,
-    (seams, tool_schemas): (&Seams, &Value),
+    (seams, tool_schemas, system, trim_noticed): (&Seams, &Value, WithSystem, &Cell<bool>),
     messages: &Value,
     on_delta: &mut dyn FnMut(&str) -> Result<(), AppError>,
 ) -> Result<provider::ChatTurn, AppError> {
@@ -214,7 +238,14 @@ fn model_request(
         Ok(resolved)
     })?;
     lease.ensure_live(now_unix())?;
-    if lease.kind() == LeaseKind::CliDelegation {
+    let delegated = lease.kind() == LeaseKind::CliDelegation;
+    let outbound = system(messages, !delegated)?;
+    let (outbound, trimmed) = context::fit(outbound, context::BUDGET);
+    if trimmed && !trim_noticed.replace(true) {
+        let _ = writeln!(std::io::stderr(), "{}", context::NOTICE);
+    }
+    let messages = &outbound;
+    if delegated {
         lease.delegate()?;
         let turn = auth_subscription::chat_turn(&target.paths, seams, ids, messages, on_delta)?;
         return turn.ok_or_else(|| {
@@ -254,12 +285,28 @@ fn run_agent(
     let tool_schemas = tools::schemas();
     let cancel = seams.cancel;
     let stdin = std::io::stdin();
-    let (mut reader, mut stderr) = (stdin.lock(), std::io::stderr());
+    let (mut reader, mut stderr) = (std::io::BufReader::new(stdin), std::io::stderr());
     let protected = protected_dirs(&target.paths);
+    // Questions go to stderr: redirected, the user could not see what `y` approves.
+    let stdin_tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    // Built on first use, when the route is known: once for the API route, which reads AGENTS.md.
+    let api_prompt = OnceCell::new();
+    let system = |messages: &Value, tools: bool| {
+        let build = || {
+            let from = (target.config.mode, stdin_tty, tools);
+            let notices = (&mut None, &mut std::io::stderr() as &mut dyn Write);
+            prompt::system_prompt(&root, &protected, from, notices)
+        };
+        if tools {
+            api_prompt.get_or_init(build).prepend(messages)
+        } else {
+            build().prepend(messages)
+        }
+    };
     let mut ctx = ToolCtx {
         root: &root,
         mode: target.config.mode,
-        stdin_tty: std::io::stdin().is_terminal(),
+        stdin_tty,
         reader: &mut reader,
         prompt: &mut stderr,
         shell_timeout: tools::SHELL_TIMEOUT,
@@ -272,6 +319,8 @@ fn run_agent(
     let http = provider::Agents::new(target.config.timeout_secs);
     // One broker for the whole run; every model request in the agent loop goes through it.
     let broker = CredentialBroker::new();
+    let mut tools_ran = false;
+    let trim_noticed = Cell::new(false);
     let outcome = agent::run(
         prior,
         prompt,
@@ -279,11 +328,17 @@ fn run_agent(
         cancel,
         stdout,
         |messages, on_delta| {
-            let seams = (seams, &tool_schemas);
+            let seams = (seams, &tool_schemas, &system as WithSystem, &trim_noticed);
             model_request(&broker, &http, target, seams, messages, on_delta)
         },
-        |call| tools::execute(&mut ctx, call),
-    )?;
+        |call| tools::execute(&mut ctx, call).inspect(|_| tools_ran = true),
+    )
+    .inspect_err(|e| {
+        let interrupted = cancel.is_cancelled() || matches!(e, AppError::BrokenPipe);
+        if tools_ran && !interrupted {
+            let _ = writeln!(std::io::stderr(), "{NOTHING_SAVED}");
+        }
+    })?;
     Ok((session_id, outcome))
 }
 

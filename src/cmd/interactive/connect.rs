@@ -8,9 +8,9 @@ use zeroize::Zeroizing;
 
 use super::{verify, ActiveModel};
 use crate::auth::policy::{self, Request, Resolved, Route};
-use crate::auth::subscription::CliAdapter;
+use crate::auth::subscription::{canonical_provider, listed_models, CliAdapter, ADAPTERS};
 use crate::auth::{AuthProviderId, AuthType};
-use crate::broker::CredentialBroker;
+use crate::broker::{route_name, CredentialBroker};
 use crate::cancel::CancelFlag;
 use crate::cli::parse_session_id;
 use crate::cmd::auth_subscription::{self, Seams};
@@ -33,6 +33,14 @@ pub(in crate::cmd) struct Connect<'a> {
     pub session_keys: BTreeMap<String, SecretString>,
     /// Where `/connect` looks for the vendors' own CLIs; `None` offers no subscription.
     pub subscription: Option<&'a Seams<'a>>,
+}
+
+/// What one `/connect` changed: a provider whose credential was deleted, and the canonical id of a
+/// subscription CLI that was just recorded.
+#[derive(Default)]
+pub(in crate::cmd) struct Outcome {
+    pub deleted: Option<String>,
+    pub connected: Option<String>,
 }
 
 pub(super) enum Acquired {
@@ -422,48 +430,74 @@ fn choose<'a>(
 
 /// The subscription branch: pick one of the installed official CLIs and record it if it is
 /// signed in. Nothing is asked for and no secret is read.
-fn subscription(c: &Connect, clis: &[&CliAdapter], (input, out, err): Io) -> Result<(), AppError> {
+fn subscription(
+    c: &Connect,
+    clis: &[&CliAdapter],
+    (input, out, err): Io,
+) -> Result<Option<String>, AppError> {
     let Some(seams) = c.subscription else {
-        return Ok(());
+        return Ok(None);
     };
     for (i, adapter) in clis.iter().enumerate() {
         writeln!(out, "[{}] {} ({})", i + 1, adapter.binary, adapter.provider)?;
     }
     let answer = ask(input, err, "CLI (number or name, blank to cancel): ")?;
     let found = answer.parse::<usize>().map_or_else(
-        |_| clis.iter().find(|a| a.binary == answer),
+        |_| {
+            let id = canonical_provider(&answer);
+            clis.iter()
+                .find(|a| a.binary == answer || a.provider.eq_ignore_ascii_case(id))
+        },
         |n| n.checked_sub(1).and_then(|i| clis.get(i)),
     );
     match found {
-        Some(adapter) => auth_subscription::connect_cli(c.paths, seams, adapter, (out, err)),
-        None if answer.is_empty() => Ok(()),
-        None => Ok(writeln!(err, "unknown CLI choice")?),
+        Some(adapter) => {
+            let connected = auth_subscription::connect_cli(c.paths, seams, adapter, (out, err))?;
+            Ok(connected.then(|| adapter.provider.to_owned()))
+        }
+        None if answer.is_empty() => Ok(None),
+        None => {
+            writeln!(err, "unknown CLI choice")?;
+            Ok(None)
+        }
     }
 }
 
-/// Runs `/connect`. Returns the provider whose credential was deleted, if any.
+/// Runs `/connect`. Reports the provider whose credential was deleted, and the subscription CLI
+/// that was recorded, if either.
 pub(in crate::cmd) fn run(
     broker: &CredentialBroker,
     c: &mut Connect,
     io: Io,
     (cancel, active): (&CancelFlag, Option<&ActiveModel>),
-) -> Result<Option<String>, AppError> {
+) -> Result<Outcome, AppError> {
     let (input, out, err) = io;
     let stored = match credentials::key_presence(c.paths) {
         Ok(stored) => stored,
-        Err(e) => return Ok(writeln!(err, "athena: {e}").map(|()| None)?),
+        Err(e) => {
+            writeln!(err, "athena: {e}")?;
+            return Ok(Outcome::default());
+        }
     };
     let (id, pending) = match choose(c, &stored, (&mut *input, &mut *out, &mut *err))? {
-        None => return Ok(None),
+        None => return Ok(Outcome::default()),
         Some(Pick::Subscription(clis)) => {
-            subscription(c, &clis, (input, out, err))?;
-            return Ok(None);
+            let connected = subscription(c, &clis, (input, out, err))?;
+            return Ok(Outcome {
+                connected,
+                ..Outcome::default()
+            });
         }
         Some(Pick::Provider(chosen)) => chosen,
     };
     match existing(c, &id, &stored, (&mut *input, &mut *out, &mut *err))? {
-        Next::Stop => return Ok(None),
-        Next::Deleted => return Ok(Some(id)),
+        Next::Stop => return Ok(Outcome::default()),
+        Next::Deleted => {
+            return Ok(Outcome {
+                deleted: Some(id),
+                ..Outcome::default()
+            })
+        }
         Next::Go => {}
     }
     let resolved = match &pending {
@@ -473,7 +507,10 @@ pub(in crate::cmd) fn run(
     let base_url = match resolved.and_then(|url| provider::check_base_url(&id, &url).map(|()| url))
     {
         Ok(url) => url,
-        Err(e) => return Ok(writeln!(err, "athena: {e}").map(|()| None)?),
+        Err(e) => {
+            writeln!(err, "athena: {e}")?;
+            return Ok(Outcome::default());
+        }
     };
     let got = acquire(
         c,
@@ -493,7 +530,52 @@ pub(in crate::cmd) fn run(
         (out, err),
         (cancel, in_use),
     )?;
-    Ok(None)
+    Ok(Outcome::default())
+}
+
+/// Makes a just-connected subscription's first entitled concrete model the session's active
+/// model, when no model is active and the policy would route it through that subscription, never
+/// to a credential billed otherwise. It passes the same policy decision as `/model`, but only the
+/// session changes: the saved default is not written. Prints the chosen `provider/model`.
+pub(in crate::cmd) fn activate_first(
+    broker: &CredentialBroker,
+    c: &Connect,
+    provider: &str,
+    active: &mut Option<ActiveModel>,
+    err: &mut dyn Write,
+) -> Result<(), AppError> {
+    if active.is_some() {
+        return Ok(());
+    }
+    let id = AuthProviderId::new(provider)?;
+    let Some((_, ent)) = credentials::subscription::selected(c.paths, &id)? else {
+        return Ok(());
+    };
+    let adapters = c.subscription.map_or(&ADAPTERS[..], |seams| seams.adapters);
+    let Some(model) = listed_models(adapters, &id, &ent).into_iter().next() else {
+        return Ok(());
+    };
+    let base_url = provider::resolve_base_url(provider, &c.providers)?;
+    let decided = broker.decide(provider, &base_url, "activate", || {
+        resolve(c, provider, Some(model.as_str()))
+    });
+    match decided {
+        Ok(resolved) if resolved.route == Route::Credential(AuthType::CliSubscription) => {
+            writeln!(err, "active model: {provider}/{model}")?;
+            *active = Some(ActiveModel {
+                provider: provider.to_owned(),
+                model,
+                base_url,
+            });
+        }
+        Ok(resolved) => writeln!(
+            err,
+            "no model activated: policy would use {} for {provider}, not the subscription",
+            route_name(resolved.route)
+        )?,
+        Err(e) => writeln!(err, "athena: {e}")?,
+    }
+    Ok(())
 }
 
 #[cfg(test)]

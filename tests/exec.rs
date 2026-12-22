@@ -40,6 +40,10 @@ impl Sandbox {
 
     /// Runs `athena` with the workspace as cwd and piped, empty stdin (not a terminal).
     fn run(&self, args: &[&str]) -> Output {
+        self.run_on_path(args, None)
+    }
+
+    fn run_on_path(&self, args: &[&str], path: Option<std::ffi::OsString>) -> Output {
         let home = self.root.join("home");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_athena"));
         cmd.args(args)
@@ -47,6 +51,8 @@ impl Sandbox {
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("ATHENA_HOME", &home)
+            // Without it the vault would use the real OS keyring.
+            .env("ATHENA_VAULT_PASSPHRASE", "pass-test-0001")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -58,6 +64,10 @@ impl Sandbox {
             "ATHENA_MAX_TURNS",
         ] {
             cmd.env_remove(var);
+        }
+        cmd.env_remove("ANTHROPIC_API_KEY");
+        if let Some(path) = path {
+            cmd.env("PATH", path);
         }
         let child = cmd.spawn().expect("athena runs");
         child.wait_with_output().unwrap()
@@ -188,13 +198,15 @@ fn write_file_tool_call_round_trip_in_auto_mode() {
     sb.assert_only(&["out.txt"]);
 
     assert_eq!(bodies[0]["model"], "m");
-    assert_eq!(bodies[0]["messages"][0]["content"], "make a file");
+    assert_eq!(bodies[0]["messages"][0]["role"], "system");
+    assert_eq!(bodies[0]["messages"][1]["content"], "make a file");
     assert!(bodies[0]["tools"].as_array().is_some_and(|t| !t.is_empty()));
     let second = bodies[1]["messages"].as_array().unwrap();
-    assert_eq!(second[1]["role"], "assistant");
-    assert_eq!(second[1]["tool_calls"][0]["function"]["name"], "write_file");
-    assert_eq!(second[2]["role"], "tool");
-    assert_eq!(second[2]["tool_call_id"], "call_1");
+    assert_eq!(second[0]["role"], "system");
+    assert_eq!(second[2]["role"], "assistant");
+    assert_eq!(second[2]["tool_calls"][0]["function"]["name"], "write_file");
+    assert_eq!(second[3]["role"], "tool");
+    assert_eq!(second[3]["tool_call_id"], "call_1");
 }
 
 #[test]
@@ -223,6 +235,12 @@ fn unattended_manual_mode_blocks_with_exit_5_and_writes_nothing() {
     server.join().unwrap();
     assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("write_file"));
+    // Both streams are named: a redirected stderr hides the question as surely as a piped stdin.
+    assert!(
+        text(&out.stderr).contains("stdin and stderr"),
+        "{}",
+        text(&out.stderr)
+    );
     assert!(!text(&out.stdout).contains("wrote"));
     sb.assert_only(&[]);
 }
@@ -241,4 +259,104 @@ fn exec_without_prompt_and_empty_stdin_is_a_usage_error() {
     let sb = Sandbox::new("noprompt", 1);
     let out = sb.run(&["--model", "ollama/m", "exec"]);
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+}
+
+#[test]
+fn agents_md_is_sent_in_the_system_message_and_never_saved() {
+    let (port, server) = mock_server(vec![text_response("one"), text_response("two")]);
+    let sb = Sandbox::new("agents", port);
+    fs::write(sb.ws().join("AGENTS.md"), "Always answer in French.").unwrap();
+    let first = sb.run(&["--model", "ollama/m", "exec", "hi"]);
+    let second = sb.run(&["--model", "ollama/m", "--resume", "exec", "again"]);
+    let bodies = server.join().unwrap();
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
+    assert_eq!(second.status.code(), Some(0), "{}", text(&second.stderr));
+    for body in &bodies {
+        let sent = body["messages"].as_array().unwrap();
+        assert_eq!(sent[0]["role"], "system");
+        let system = sent[0]["content"].as_str().unwrap();
+        assert!(system.contains("| Always answer in French."), "{system}");
+        assert!(system.contains("Tool rules"), "{system}");
+        assert!(system.contains("ends the run"), "{system}");
+        assert_eq!(sent.iter().filter(|m| m["role"] == "system").count(), 1);
+    }
+    let mut files = Vec::new();
+    collect(&sb.root, &sb.root, &mut files);
+    let saved: String = files
+        .iter()
+        .filter(|f| f.contains("sessions/"))
+        .map(|f| fs::read_to_string(sb.root.join(f)).unwrap())
+        .collect();
+    assert!(saved.contains("again"), "{files:?}");
+    assert!(!saved.contains("French") && !saved.contains(r#""system""#));
+}
+
+#[test]
+fn a_secret_in_agents_md_is_never_sent_and_the_run_continues() {
+    let (port, server) = mock_server(vec![text_response("fine")]);
+    let sb = Sandbox::new("agentskey", port);
+    let key = format!("sk-{}", "abcdEFGH1234".repeat(3));
+    fs::write(sb.ws().join("AGENTS.md"), format!("key: {key}")).unwrap();
+    let out = sb.run(&["--model", "ollama/m", "exec", "hi"]);
+    let bodies = server.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!bodies[0].to_string().contains(&key));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("AGENTS.md left out") && !err.contains(&key),
+        "{err}"
+    );
+}
+
+/// The `exec` route is only known once the lease is taken, so this goes through the real binary.
+#[test]
+fn a_subscription_exec_neither_reads_nor_reports_agents_md() {
+    let sb = Sandbox::new("subagents", 1);
+    let bin = sb.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    #[cfg(windows)]
+    fs::write(
+        bin.join("claude.cmd"),
+        "@echo off\r\nif \"%1\"==\"auth\" exit /b 0\r\nfindstr \"^\" > nul\r\necho from-the-cli\r\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mock = bin.join("claude");
+        let script = "#!/bin/sh\n[ \"$1\" = auth ] && exit 0\ncat >/dev/null\necho from-the-cli\n";
+        fs::write(&mock, script).unwrap();
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(sb.ws().join("AGENTS.md"), [0xff]).unwrap();
+    // The mock goes first, so a real `claude` on PATH is never started.
+    let rest = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(bin.clone()).chain(std::env::split_paths(&rest));
+    let path = std::env::join_paths(dirs).unwrap();
+
+    let connect = ["auth", "subscription", "connect", "anthropic", "personal"];
+    let out = sb.run_on_path(&connect, Some(path.clone()));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let exec = ["--model", "anthropic/claude-haiku-5-5", "exec", "hi"];
+    let out = sb.run_on_path(&exec, Some(path));
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(
+        text(&out.stdout).contains("from-the-cli"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(!err.contains("AGENTS.md"), "{err}");
+}
+
+/// `run` pipes stderr, so this is also `athena exec ... 2>log` for a run needing no approval.
+#[test]
+fn plan_mode_runs_with_a_redirected_stderr() {
+    let (port, server) = mock_server(vec![write_call(), text_response("planned")]);
+    let sb = Sandbox::new("plan", port);
+    let out = sb.run(&["--model", "ollama/m", "--mode", "plan", "exec", "go"]);
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout).trim(), "planned");
+    sb.assert_only(&[]);
 }

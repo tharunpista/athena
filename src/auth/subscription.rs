@@ -70,6 +70,46 @@ pub struct CliAdapter {
     /// entitlement names), never a pattern. shortcut: a CLI with no verified names lists none and
     /// the user types an exact name, to be upgraded once its names are checked.
     pub known: &'static [&'static str],
+    /// A file the CLI writes when a sign-in succeeds. Checked for existence before the status
+    /// command runs; `None` leaves the status command as the only authority.
+    pub login_file: Option<LoginFile>,
+}
+
+/// Where a CLI keeps its sign-in file: under the directory named by `home_var` when that is set,
+/// else under the user's home. Only existence is ever checked; the file is never read.
+#[derive(Debug)]
+pub struct LoginFile {
+    pub home_var: &'static str,
+    pub dir: &'static str,
+    pub file: &'static str,
+}
+
+/// Spellings a user may type for a subscription provider, mapped to the canonical provider id.
+/// They apply to subscription commands only (`auth subscription` and `/connect`), never to `-m`
+/// or the policy commands.
+const PROVIDER_ALIASES: [(&str, &str); 3] = [
+    ("claude", "anthropic"),
+    ("codex", "openai"),
+    ("google", "gemini"),
+];
+
+/// The subscription providers a user may name, for error messages.
+pub const SUBSCRIPTION_PROVIDERS: &str = "claude (anthropic), codex (openai), gemini (google)";
+
+/// The canonical provider id for a name the user typed, in any case. Unknown names come back
+/// unchanged.
+pub fn canonical_provider(name: &str) -> &str {
+    PROVIDER_ALIASES
+        .iter()
+        .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+        .map_or(name, |(_, canonical)| canonical)
+}
+
+/// The error for a provider that has no official CLI route, naming the ones that do.
+pub fn unsupported_provider(name: &str) -> AppError {
+    config(format!(
+        "no subscription CLI for `{name}`: use one of {SUBSCRIPTION_PROVIDERS}"
+    ))
 }
 
 pub static ADAPTERS: [CliAdapter; 3] = [
@@ -87,6 +127,7 @@ pub static ADAPTERS: [CliAdapter; 3] = [
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
         ],
+        login_file: None,
     },
     CliAdapter {
         provider: "openai",
@@ -105,6 +146,7 @@ pub static ADAPTERS: [CliAdapter; 3] = [
         // Names from the Codex CLI docs and their mirrors (`codex -m gpt-5.5`); confirm against
         // the official models page before relying on the exact list.
         known: &["gpt-5.5", "gpt-5.3-codex"],
+        login_file: None,
     },
     CliAdapter {
         provider: "gemini",
@@ -112,7 +154,7 @@ pub static ADAPTERS: [CliAdapter; 3] = [
         status_args: &["--version"],
         turn_args: &["-p", "Answer the request on stdin."],
         model_flag: Some("-m"),
-        signin: None,
+        signin: Some("gemini"),
         models: &["gemini-*"],
         // Names from the Gemini CLI model docs and their mirrors (`gemini -m gemini-2.5-pro`);
         // confirm against the official model selection page before relying on the exact list.
@@ -122,6 +164,13 @@ pub static ADAPTERS: [CliAdapter; 3] = [
             "gemini-2.5-flash-lite",
             "gemini-3-pro-preview",
         ],
+        // shortcut: the file location is assumed from the CLI's default layout (`~/.gemini`) and
+        // is not verified: the CLI is not installed on the development machine.
+        login_file: Some(LoginFile {
+            home_var: "GEMINI_CLI_HOME",
+            dir: ".gemini",
+            file: "oauth_creds.json",
+        }),
     },
 ];
 
@@ -284,6 +333,113 @@ fn command(binary: &Path, args: &[&str]) -> Command {
     command
 }
 
+/// The message prefix of a CLI that exited non-zero; the redacted reason follows it.
+const CLI_FAILED: &str = "the official CLI reported an error";
+/// At most this many characters of a CLI's reason reach the user.
+const REASON_CHARS: usize = 512;
+
+/// Characters that show nothing yet would split a secret the scanner should see whole.
+fn invisible(c: char) -> bool {
+    (c.is_control() && !c.is_whitespace())
+        || matches!(
+            c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}' | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// Deletes whole CSI, OSC and other escape sequences, then the remaining invisible characters.
+fn strip_invisible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let introducer = match c {
+            '\u{1b}' => chars.next_if(|n| matches!(n, '[' | ']')),
+            '\u{9b}' => Some('['),
+            '\u{9d}' => Some(']'),
+            _ => None,
+        };
+        match introducer {
+            Some('[') => {
+                while chars.next_if(|n| matches!(n, '!'..='?')).is_some() {}
+                chars.next_if(|n| matches!(n, '@'..='~'));
+            }
+            // OSC ends at BEL or ST (`ESC \\`); an unterminated one ends with its line.
+            Some(_) => {
+                while let Some(n) = chars.next_if(|n| *n != '\n') {
+                    if matches!(n, '\u{7}' | '\u{9c}')
+                        || (n == '\u{1b}' && chars.next_if_eq(&'\\').is_some())
+                    {
+                        break;
+                    }
+                }
+            }
+            // `ESC ( B` and kin: intermediates, then one final byte.
+            None if c == '\u{1b}' => {
+                if chars.next_if(|n| matches!(n, '!'..='/')).is_some() {
+                    while chars.next_if(|n| matches!(n, '!'..='/')).is_some() {}
+                    chars.next_if(|n| matches!(n, '0'..='~'));
+                }
+            }
+            None if invisible(c) => {}
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// Where the token after the first `Bearer ` (any case) starts.
+fn bearer_token_at(text: &str) -> Option<usize> {
+    const WORD: &str = "bearer";
+    text.to_ascii_lowercase()
+        .match_indices(WORD)
+        .find_map(|(at, _)| {
+            let after = &text[at + WORD.len()..];
+            let token = after.trim_start();
+            (token.len() < after.len() && !token.is_empty()).then(|| text.len() - token.len())
+        })
+}
+
+/// Redacts `text` and, after the first mask, withholds everything else: a key wrapped onto the
+/// next line must not leak its tail.
+fn redact_and_cut(text: &str) -> String {
+    const MARK: &str = "[REDACTED ";
+    let redacted = scanner::redact(text);
+    let found = (redacted != text).then(|| redacted.find(MARK)).flatten();
+    let Some(cut) = found.into_iter().chain(bearer_token_at(&redacted)).min() else {
+        return redacted;
+    };
+    let (kept, rest) = redacted.split_at(cut);
+    match rest.find(']') {
+        Some(end) if rest.starts_with(MARK) => format!("{kept}{}", &rest[..=end]),
+        _ => format!("{kept}[REDACTED]"),
+    }
+}
+
+/// The reason a CLI gave on stderr, for the user: redacted, one line, bounded. A stream cut short
+/// loses its last (possibly partial) line before redaction, so a secret split by the cut never
+/// reaches the output as a fragment.
+pub fn failure_detail(stderr: &str, truncated: bool) -> String {
+    let complete = match (truncated, stderr.rfind('\n')) {
+        (true, Some(cut)) => &stderr[..cut],
+        (true, None) => "",
+        (false, _) => stderr,
+    };
+    let redacted = redact_and_cut(&strip_invisible(complete));
+    let flat: String = redacted
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let words = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown: String = words.chars().take(REASON_CHARS).collect();
+    if shown.is_empty() {
+        String::new()
+    } else {
+        format!(": {shown}")
+    }
+}
+
 fn run(
     command: Command,
     input: String,
@@ -292,9 +448,10 @@ fn run(
 ) -> Result<String, AppError> {
     match run_program(command, input, timeout, cancel) {
         Ok(done) if done.code == Some(0) => Ok(done.stdout),
-        Ok(_) => Err(AppError::Runtime(
-            "the official CLI reported an error".into(),
-        )),
+        Ok(done) => Err(AppError::Runtime(format!(
+            "{CLI_FAILED}{}",
+            failure_detail(&done.stderr, done.stderr_truncated)
+        ))),
         Err(Interrupted::Cancelled) => Err(AppError::Cancelled),
         Err(Interrupted::TimedOut) => Err(AppError::Runtime("the official CLI timed out".into())),
         Err(Interrupted::Overflow) => Err(AppError::Runtime(
@@ -316,12 +473,48 @@ pub fn inspect_status(
     run(cmd, String::new(), timeout, cancel)
         .map(|_| ())
         .map_err(|e| match e {
-            AppError::Runtime(m) if m.ends_with("reported an error") => config(format!(
-                "the official `{}` CLI reports no active login: sign in with that tool first",
-                adapter.binary
+            AppError::Runtime(m) if m.starts_with(CLI_FAILED) => config(format!(
+                "the official `{}` CLI reports no active login: sign in with that tool first{}",
+                adapter.binary,
+                &m[CLI_FAILED.len()..]
             )),
             other => other,
         })
+}
+
+/// Whether the CLI's sign-in file exists, looked up through `env` (the parent's variables). The
+/// file is not opened: its content is a credential and is never read.
+pub fn login_file_present(login: &LoginFile, env: &dyn Fn(&str) -> Option<String>) -> bool {
+    login_file_path(login, env).is_some_and(|path| path.is_file())
+}
+
+/// Where the sign-in file is expected; an empty `home_var` counts as unset.
+fn login_file_path(login: &LoginFile, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let base = env(login.home_var)
+        .filter(|dir| !dir.is_empty())
+        .or_else(|| env("USERPROFILE"))
+        .or_else(|| env("HOME"))?;
+    Some(PathBuf::from(base).join(login.dir).join(login.file))
+}
+
+/// Refuses an adapter whose sign-in file is missing, before any process starts.
+pub fn ensure_login_file(
+    adapter: &CliAdapter,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), AppError> {
+    match &adapter.login_file {
+        Some(login) if !login_file_present(login, env) => {
+            let expected = login_file_path(login, env)
+                .unwrap_or_else(|| Path::new("~").join(login.dir).join(login.file));
+            Err(config(format!(
+                "the official `{}` CLI reports no active login: sign in with that tool first \
+                 (expected sign-in file {}; this location is unverified)",
+                adapter.binary,
+                expected.display()
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Everything one delegated turn needs except the cancel flag.

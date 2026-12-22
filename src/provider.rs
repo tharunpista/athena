@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::cancel::CancelFlag;
 use crate::config::{ProviderEntry, SecretString};
+use crate::display::is_hidden;
 use crate::error::AppError;
 
 mod anthropic;
@@ -289,13 +290,7 @@ fn list_models_noted(
             None => base.clone(),
         };
         let json = fetch_models_page(route, &url, api_key)?;
-        ids.extend(
-            json["data"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|m| m["id"].as_str().map(str::to_owned)),
-        );
+        ids.extend(model_ids(json["data"].as_array().into_iter().flatten()));
         cursor = pagination::next_cursor(&json);
         let Some((_, token)) = &cursor else { break };
         if asked.contains(token) {
@@ -310,6 +305,14 @@ fn list_models_noted(
     ids.sort();
     ids.dedup();
     Ok((ids, note))
+}
+
+/// The listed IDs. One with a hidden character is dropped: it is printed wherever models are.
+fn model_ids<'a>(data: impl IntoIterator<Item = &'a serde_json::Value>) -> Vec<String> {
+    data.into_iter()
+        .filter_map(|m| m["id"].as_str().filter(|id| !id.chars().any(is_hidden)))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// One model-list page; a body without a `data` array is malformed. Bodies are never echoed.
@@ -362,10 +365,7 @@ pub fn probe_models(
     let data = body["data"]
         .as_array()
         .ok_or_else(|| ProviderError::new(ErrorKind::MalformedResponse, ""))?;
-    let mut ids: Vec<String> = data
-        .iter()
-        .filter_map(|m| m["id"].as_str().map(str::to_owned))
-        .collect();
+    let mut ids = model_ids(data);
     ids.sort();
     ids.dedup();
     Ok(ids)
@@ -666,10 +666,10 @@ fn device_field<'a>(json: &'a serde_json::Value, key: &str) -> Result<&'a str, A
 
 const MAX_PROMPT_FIELD: usize = 200;
 
-/// Server text shown on the terminal: no control characters (blocks ANSI/OSC injection), capped.
+/// Server text shown on the terminal: no control or bidi characters (blocks ANSI/OSC injection), capped.
 fn printable(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !is_hidden(*c))
         .take(MAX_PROMPT_FIELD)
         .collect()
 }

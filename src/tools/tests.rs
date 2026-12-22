@@ -382,6 +382,127 @@ fn child_environment_keeps_only_allowlisted_variables() {
     );
 }
 
+/// A program that writes about 126 KB to stderr, then exits 0.
+fn stderr_flood_command() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.raw_arg(
+            "/D /C for /L %i in (1,1,3000) do @echo 0123456789012345678901234567890123456789 1>&2",
+        );
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "yes 0123456789012345678901234567890123456789 | head -n 3000 >&2",
+        ]);
+        cmd
+    }
+}
+
+#[test]
+fn stderr_is_kept_up_to_its_cap_and_the_cut_is_reported() {
+    let finished = crate::tools::process::run_program(
+        stderr_flood_command(),
+        String::new(),
+        Duration::from_secs(60),
+        &CancelFlag::new(),
+    )
+    .unwrap_or_else(|_| panic!("the flood program did not finish"));
+    assert_eq!(finished.code, Some(0));
+    assert!(
+        finished.stderr.len() <= 16 * 1024,
+        "{}",
+        finished.stderr.len()
+    );
+    assert!(finished.stderr.contains("0123456789"));
+    assert!(finished.stderr_truncated);
+}
+
+/// Exits 0 at once, leaving a child that holds both pipes open for several seconds.
+fn pipe_holding_command() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.raw_arg("/D /C echo partial 1>&2 & start /b ping -n 7 127.0.0.1 >nul");
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo partial >&2; sleep 6 &"]);
+        cmd
+    }
+}
+
+#[test]
+fn a_held_stderr_pipe_is_reported_as_cut_and_both_waits_share_one_grace() {
+    let started = std::time::Instant::now();
+    let finished = crate::tools::process::run_program(
+        pipe_holding_command(),
+        String::new(),
+        Duration::from_secs(60),
+        &CancelFlag::new(),
+    )
+    .unwrap_or_else(|_| panic!("the program did not finish"));
+    let took = started.elapsed();
+    assert_eq!(finished.code, Some(0));
+    assert!(finished.stderr.contains("partial"), "{}", finished.stderr);
+    assert!(
+        finished.stderr_truncated,
+        "an unfinished drain is a cut stream"
+    );
+    assert!(took < Duration::from_millis(3500), "{took:?}");
+}
+
+#[test]
+fn official_cli_config_directories_pass_and_secret_names_do_not() {
+    let mut cmd = std::process::Command::new("unused");
+    let planted = [
+        ("CODEX_HOME", "/cfg/codex"),
+        ("CLAUDE_CONFIG_DIR", "/cfg/claude"),
+        ("XDG_CONFIG_HOME", "/cfg/xdg"),
+        ("GEMINI_CLI_HOME", "/cfg/gemini"),
+        ("XDG_STATE_HOME", "/cfg/state"),
+        ("XDG_CACHE_HOME", "/cfg/cache"),
+        ("OPENAI_API_KEY", "planted-fake-value-0004"),
+        ("CODEX_TOKEN", "planted-fake-value-0005"),
+        ("GEMINI_SECRET", "planted-fake-value-0006"),
+        ("ATHENA_HOME", "planted-fake-value-0007"),
+    ];
+    for (name, value) in planted {
+        cmd.env(name, value);
+    }
+    scrub_env(&mut cmd);
+    let kept: Vec<(String, Option<String>)> = cmd
+        .get_envs()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value.map(|v| v.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    for (name, value) in &planted[..6] {
+        assert!(
+            kept.iter()
+                .any(|(n, v)| n == name && v.as_deref() == Some(*value)),
+            "{name} was dropped"
+        );
+    }
+    for (name, _) in &planted[6..] {
+        assert!(
+            !kept.iter().any(|(n, _)| n == name),
+            "{name} was passed through"
+        );
+    }
+}
+
 #[test]
 fn only_the_named_runtime_basics_are_allowed() {
     for name in [
@@ -770,7 +891,9 @@ fn shell_refuses_a_link_that_resolves_into_se_home() {
     let _ = fs::remove_dir_all(&root);
 }
 
+mod diff;
 mod more;
+mod typeahead;
 
 #[test]
 fn auto_mode_refuses_a_shell_call_that_nobody_approved() {

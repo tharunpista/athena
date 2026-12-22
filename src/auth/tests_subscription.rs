@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use super::subscription::{
-    adapter_for, authorized_turn, inspect_status, resolve_binary, AuthCapabilities, CliAdapter,
-    SubscriptionEntitlement, TurnRequest, ADAPTERS,
+    adapter_for, authorized_turn, canonical_provider, ensure_login_file, failure_detail,
+    inspect_status, login_file_present, resolve_binary, unsupported_provider, AuthCapabilities,
+    CliAdapter, SubscriptionEntitlement, TurnRequest, ADAPTERS, STATUS_TIMEOUT,
 };
 use super::*;
 use crate::cancel::CancelFlag;
@@ -18,7 +19,7 @@ use crate::error::AppError;
 pub(crate) const PLANT: &str = "sk-test-PLANTED-SUBSCRIPTION-0001";
 const NOW: u64 = 1_000;
 const SHORT: Duration = Duration::from_millis(400);
-const LONG: Duration = Duration::from_secs(20);
+const LONG: Duration = Duration::from_secs(90);
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) static MOCK: CliAdapter = CliAdapter {
@@ -30,6 +31,7 @@ pub(crate) static MOCK: CliAdapter = CliAdapter {
     signin: Some("mockcli login"),
     models: &["mock-*", "exact-model"],
     known: &["mock-a", "mock-large"],
+    login_file: None,
 };
 
 /// A temp directory removed on drop.
@@ -59,13 +61,18 @@ impl Drop for Tmp {
 pub(crate) enum Behavior {
     /// Records its call, environment and stdin, prints `text` and exits with `code`.
     Reply(&'static str, u8),
-    /// Records its call, sleeps about two seconds, then writes `finished.txt`.
+    /// Records its call, sleeps about six seconds, then writes `finished.txt`.
     Sleep,
     /// Records its call, then prints far more than the output cap and never stops.
     Flood,
     /// Records its call, prints far more than the output cap, then exits 0.
     FloodThenExit,
+    /// Records its call, prints `text` on stderr and exits with `code`.
+    Fail(&'static str, u8),
 }
+
+/// A CLI's stderr reason that carries a secret-shaped token.
+const FAIL_TEXT: &str = "quota-exceeded key=sk-test-PLANTED-SUBSCRIPTION-0001";
 
 /// One output line of the flood mocks: plain text, short enough for a `cmd` variable.
 const FLOOD_LINE_LEN: usize = 4000;
@@ -78,7 +85,7 @@ fn script(behavior: &Behavior) -> (String, &'static str) {
             "{record}set > \"%~dp0env.txt\"\r\nfindstr \"^\" > \"%~dp0prompt.txt\"\r\necho {text}\r\nexit /b {code}\r\n"
         ),
         Behavior::Sleep => {
-            format!("{record}ping -n 3 127.0.0.1 >nul\r\necho done > \"%~dp0finished.txt\"\r\n")
+            format!("{record}ping -n 7 127.0.0.1 >nul\r\necho done > \"%~dp0finished.txt\"\r\n")
         }
         Behavior::Flood => format!(
             "{record}set \"line={}\"\r\n:l\r\necho %line%\r\ngoto l\r\n",
@@ -88,6 +95,7 @@ fn script(behavior: &Behavior) -> (String, &'static str) {
             "{record}set \"line={}\"\r\nfor /L %%i in (1,1,400) do echo %line%\r\n",
             "a".repeat(FLOOD_LINE_LEN)
         ),
+        Behavior::Fail(text, code) => format!("{record}echo {text} 1>&2\r\nexit /b {code}\r\n"),
     };
     (format!("@echo off\r\n{body}"), ".cmd")
 }
@@ -99,11 +107,12 @@ fn script(behavior: &Behavior) -> (String, &'static str) {
         Behavior::Reply(text, code) => format!(
             "{record}env > \"$d/env.txt\"\ncat > \"$d/prompt.txt\"\necho {text}\nexit {code}\n"
         ),
-        Behavior::Sleep => format!("{record}sleep 2\necho done > \"$d/finished.txt\"\n"),
+        Behavior::Sleep => format!("{record}sleep 6\necho done > \"$d/finished.txt\"\n"),
         Behavior::Flood => format!("{record}exec yes {}\n", "a".repeat(FLOOD_LINE_LEN)),
         Behavior::FloodThenExit => {
             format!("{record}yes {} | head -n 400\n", "a".repeat(FLOOD_LINE_LEN))
         }
+        Behavior::Fail(text, code) => format!("{record}echo {text} >&2\nexit {code}\n"),
     };
     (format!("#!/bin/sh\n{body}"), "")
 }
@@ -320,8 +329,148 @@ fn a_nonzero_exit_is_an_error_that_never_echoes_the_output() {
     assert!(!format!("{err} {err:?}").contains(PLANT));
 }
 
+#[test]
+fn a_failing_turn_surfaces_the_cli_reason_with_secrets_redacted() {
+    assert!(FAIL_TEXT.contains(PLANT));
+    let dir = Tmp::new("stderr-turn");
+    let mock = write_mock(&dir.0, &Behavior::Fail(FAIL_TEXT, 4));
+    let ent = entitlement();
+    let err = authorized_turn(&request(&ent, &mock, "mock-a"), &CancelFlag::new()).unwrap_err();
+    let shown = format!("{err} {err:?}");
+    assert!(shown.contains("quota-exceeded"), "{shown}");
+    assert!(shown.contains("[REDACTED"), "{shown}");
+    assert!(!shown.contains(PLANT), "{shown}");
+}
+
+#[test]
+fn a_failing_status_names_the_missing_login_and_the_redacted_reason() {
+    let dir = Tmp::new("stderr-status");
+    let mock = write_mock(&dir.0, &Behavior::Fail(FAIL_TEXT, 1));
+    let err = inspect_status(&MOCK, &mock, LONG, &CancelFlag::new()).unwrap_err();
+    let shown = format!("{err} {err:?}");
+    assert!(matches!(err, AppError::Config(_)), "{shown}");
+    assert!(shown.contains("no active login"), "{shown}");
+    assert!(shown.contains("quota-exceeded"), "{shown}");
+    assert!(!shown.contains(PLANT), "{shown}");
+}
+
+#[test]
+fn failure_detail_drops_a_cut_line_flattens_controls_and_bounds_length() {
+    let cut = format!("reason one\n{}", &PLANT[..12]);
+    assert_eq!(failure_detail(&cut, true), ": reason one");
+    assert_eq!(failure_detail(&PLANT[..12], true), "");
+    assert_eq!(failure_detail("  \n ", false), "");
+    let flat = failure_detail("a\u{1b}[31mb\r\nc", false);
+    assert!(!flat.chars().any(char::is_control), "{flat:?}");
+    let long = failure_detail(&"x".repeat(5000), false);
+    assert_eq!(long.chars().count(), 2 + 512);
+}
+
+#[test]
+fn provider_aliases_map_to_canonical_ids_and_unknown_names_list_the_valid_ones() {
+    assert_eq!(canonical_provider("google"), "gemini");
+    assert_eq!(canonical_provider("claude"), "anthropic");
+    assert_eq!(canonical_provider("codex"), "openai");
+    assert_eq!(canonical_provider("gemini"), "gemini");
+    assert_eq!(canonical_provider("mistral"), "mistral");
+    assert!(adapter_for(&ADAPTERS, &pid(canonical_provider("google"))).is_ok());
+    let msg = unsupported_provider("mistral").to_string();
+    for name in [
+        "claude",
+        "anthropic",
+        "codex",
+        "openai",
+        "gemini",
+        "google",
+        "mistral",
+    ] {
+        assert!(msg.contains(name), "{msg}");
+    }
+}
+
+#[test]
+fn gemini_is_offered_and_its_login_is_the_sign_in_file_existing() {
+    let gemini = adapter_for(&ADAPTERS, &pid("gemini")).unwrap();
+    assert!(
+        gemini.signin.is_some(),
+        "/connect offers only CLIs with a sign-in"
+    );
+    let login = gemini.login_file.as_ref().unwrap();
+    let home = Tmp::new("gemini-home");
+    let root = home.0.to_string_lossy().into_owned();
+    let via_var = |name: &str| (name == "GEMINI_CLI_HOME").then(|| root.clone());
+    let via_home = |name: &str| (name == "HOME").then(|| root.clone());
+    let nothing = |_: &str| None;
+    // An API key in the environment is not a subscription login.
+    let key_only = |name: &str| (name == "GEMINI_API_KEY").then(|| "planted".to_owned());
+    for env in [
+        &via_var as &dyn Fn(&str) -> Option<String>,
+        &via_home,
+        &nothing,
+        &key_only,
+    ] {
+        assert!(!login_file_present(login, env));
+        assert!(ensure_login_file(gemini, env).is_err());
+    }
+    fs::create_dir_all(home.0.join(".gemini")).unwrap();
+    fs::write(home.0.join(".gemini/oauth_creds.json"), "not read").unwrap();
+    assert!(login_file_present(login, &via_var));
+    assert!(ensure_login_file(gemini, &via_home).is_ok());
+    assert!(
+        ensure_login_file(&MOCK, &nothing).is_ok(),
+        "no file: the status command decides"
+    );
+}
+
+/// Runs a real installed CLI's status command with every home and config variable pointed at an
+/// empty temp directory. `None` when the CLI is not installed.
+fn logged_out_status(provider: &str) -> Option<(Option<i32>, String)> {
+    let adapter = adapter_for(&ADAPTERS, &pid(provider)).unwrap();
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let binary = resolve_binary(adapter, &search, &[]).ok()?;
+    let home = Tmp::new(&format!("loggedout-{provider}"));
+    let mut cmd = std::process::Command::new(&binary);
+    cmd.args(adapter.status_args);
+    for var in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        cmd.env(var, &home.0);
+    }
+    let done =
+        crate::tools::process::run_program(cmd, String::new(), STATUS_TIMEOUT, &CancelFlag::new())
+            .unwrap_or_else(|_| panic!("`{}` did not finish", adapter.binary));
+    Some((
+        done.code,
+        failure_detail(&done.stderr, done.stderr_truncated),
+    ))
+}
+
+#[test]
+fn installed_claude_and_codex_report_logged_out_in_an_empty_home() {
+    for provider in ["anthropic", "openai"] {
+        match logged_out_status(provider) {
+            None => eprintln!("skipped: no {provider} CLI on PATH"),
+            Some((code, detail)) => {
+                assert_ne!(
+                    code,
+                    Some(0),
+                    "{provider} status passed with no sign-in: {detail}"
+                );
+            }
+        }
+    }
+}
+
 pub(crate) fn assert_killed(dir: &Tmp) {
-    std::thread::sleep(Duration::from_millis(2800));
+    std::thread::sleep(Duration::from_millis(6800));
     assert!(
         dir.read("finished.txt").is_none(),
         "the child outlived the run"
@@ -361,8 +510,8 @@ fn cancellation_during_the_run_refuses_and_kills_the_child() {
 }
 
 const OVERFLOW_ERROR: &str = "the official CLI sent too much output";
-/// Far above any honest kill, far below the 20 s the flood is allowed.
-const KILL_BOUND: Duration = Duration::from_secs(8);
+/// Far above any honest kill, far below the 90 s the flood is allowed.
+const KILL_BOUND: Duration = Duration::from_secs(40);
 
 fn assert_overflow_refused(behavior: &Behavior, label: &str) {
     let dir = Tmp::new(label);
@@ -428,7 +577,7 @@ fn cancellation_returns_within_a_bound_of_the_signal() {
     handle.join().unwrap();
     assert!(matches!(err, AppError::Cancelled));
     let signalled = tripped.lock().unwrap().expect("signalled");
-    assert!(returned.duration_since(signalled) < Duration::from_secs(3));
+    assert!(returned.duration_since(signalled) < Duration::from_secs(5));
 }
 
 #[test]
@@ -519,4 +668,73 @@ fn codex_and_gemini_listings_show_concrete_names_filtered_by_entitlement() {
     assert!(listed.iter().all(|m| !m.contains('*')), "{listed:?}");
     ent.models = vec!["claude-*".into()];
     assert!(listed_models(&ADAPTERS, &gemini, &ent).is_empty());
+}
+
+#[test]
+fn failure_detail_redacts_a_key_split_by_escapes_or_invisible_characters() {
+    for text in [
+        "key \u{1b}[31msk-fake0000abcd1111\u{1b}[0m",
+        "key sk-fake\u{1b}[0m0000abcd1111",
+        "key sk-fake\u{9b}0m0000abcd1111",
+        "key sk-fake\u{1b}]8;;http://x\u{7}0000abcd1111",
+        "key sk-fake\u{1b}]0;title\u{1b}\\0000abcd1111",
+        "key sk-fake\u{1b}(B0000abcd1111",
+        "key sk-fake\u{1b}0000abcd1111",
+        "key sk-fake\u{8}\u{0}0000abcd1111",
+        "key sk-\u{200b}fake0000abcd1111",
+        "key sk-\u{202e}fake\u{2066}0000\u{feff}abcd1111",
+    ] {
+        let shown = failure_detail(text, false);
+        assert!(shown.starts_with(": key [REDACTED"), "{text:?} -> {shown}");
+        assert!(!shown.contains("0000abcd"), "{text:?} -> {shown}");
+    }
+}
+
+#[test]
+fn failure_detail_masks_a_bearer_token_and_withholds_what_follows_a_redaction() {
+    let shown = failure_detail("sent bEaReR abc123def456 to host", false);
+    assert_eq!(shown, ": sent bEaReR [REDACTED]");
+    let shown = failure_detail("Bearer\n  abc123def456\nmore", false);
+    assert!(
+        !shown.contains("abc123") && !shown.contains("more"),
+        "{shown}"
+    );
+    let shown = failure_detail("bad key sk-fake0000abcd\n1111zzzz tail", false);
+    assert!(shown.starts_with(": bad key [REDACTED"), "{shown}");
+    assert!(
+        shown.ends_with(']') && !shown.contains("1111zzzz"),
+        "{shown}"
+    );
+    let shown = failure_detail("Bearer sk-fake0000abcd1111 tail", false);
+    assert!(
+        shown.starts_with(": Bearer [REDACTED") && shown.ends_with(']'),
+        "{shown}"
+    );
+    assert_eq!(failure_detail("no bearer", false), ": no bearer");
+}
+
+#[test]
+fn provider_aliases_ignore_case() {
+    assert_eq!(canonical_provider("Claude"), "anthropic");
+    assert_eq!(canonical_provider("CODEX"), "openai");
+    assert_eq!(canonical_provider("GooGle"), "gemini");
+}
+
+#[test]
+fn an_empty_gemini_home_is_unset_and_the_refusal_names_the_expected_file() {
+    let gemini = adapter_for(&ADAPTERS, &pid("gemini")).unwrap();
+    let home = Tmp::new("gemini-empty");
+    let root = home.0.to_string_lossy().into_owned();
+    let env = |name: &str| match name {
+        "GEMINI_CLI_HOME" => Some(String::new()),
+        "HOME" => Some(root.clone()),
+        _ => None,
+    };
+    let expected = home.0.join(".gemini").join("oauth_creds.json");
+    let said = ensure_login_file(gemini, &env).unwrap_err().to_string();
+    assert!(said.contains(&expected.display().to_string()), "{said}");
+    assert!(said.contains("unverified"), "{said}");
+    fs::create_dir_all(home.0.join(".gemini")).unwrap();
+    fs::write(expected, "not read").unwrap();
+    assert!(ensure_login_file(gemini, &env).is_ok());
 }

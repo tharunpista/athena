@@ -1,19 +1,22 @@
-//! Core tools (read_file, write_file, edit_file, grep, shell), their workspace containment
-//! and the mode/approval gate. Tool failures are returned as `error: ...` text for the model;
-//! only a blocked approval is a Rust error.
+//! Core tools (read_file, write_file, edit_file, grep, list_files, shell), their workspace
+//! containment and the mode/approval gate. Tool failures are returned as `error: ...` text for
+//! the model; only a blocked approval is a Rust error.
 
 use std::fs;
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 mod approval;
 pub(crate) mod process;
 mod shell;
+pub(crate) mod typeahead;
 use approval::*;
 use process::shell;
+pub(crate) use shell::plain_dir;
 use shell::*;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use typeahead::AnswerInput;
 
 use rand::{rngs::OsRng, TryRngCore};
 use serde_json::{json, Value};
@@ -27,16 +30,19 @@ pub const READ_CAP: usize = 256 * 1024;
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(60);
 const OUTPUT_CAP: usize = 64 * 1024;
 const MAX_GREP_RESULTS: usize = 200;
+const MAX_LIST_ENTRIES: usize = 500;
 const MAX_LINE_CHARS: usize = 300;
 const SKIPPED_DIRS: [&str; 3] = [".git", "target", "node_modules"];
+const EDITED: &str = "edited 1 occurrence";
 
 /// Everything a tool run needs; the reader and prompt are injected so tests need no terminal.
 pub struct ToolCtx<'a> {
     /// Canonicalized workspace root.
     pub root: &'a Path,
     pub mode: WorkMode,
+    /// Approval can be asked: answers come from a terminal and questions are shown on one.
     pub stdin_tty: bool,
-    pub reader: &'a mut dyn BufRead,
+    pub reader: &'a mut dyn AnswerInput,
     pub prompt: &'a mut dyn Write,
     pub shell_timeout: Duration,
     pub cancel: &'a CancelFlag,
@@ -76,6 +82,12 @@ pub fn schemas() -> Value {
             "Literal substring search; prints path:line:text.",
             json!({"pattern": string("literal text"), "path": string("optional relative path")}),
             json!(["pattern"])
+        ),
+        tool(
+            "list_files",
+            "List files recursively as workspace-relative paths.",
+            json!({"path": string("optional relative directory")}),
+            json!([])
         ),
         tool(
             "shell",
@@ -179,20 +191,84 @@ fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing string argument `{key}`"))
 }
 
-/// Opens first and checks the handle, so a FIFO or device (length 0, blocks forever) is refused
-/// and a file that grows after the check still cannot exceed the cap.
+/// How the shell tool starts a command, e.g. `cmd /C`, read from the command it builds.
+pub(crate) fn shell_invocation() -> String {
+    let command = shell_command("");
+    let words = std::iter::once(command.get_program()).chain(command.get_args().take(1));
+    let words: Vec<_> = words.map(|w| w.to_string_lossy()).collect();
+    words.join(" ")
+}
+
+/// A workspace Markdown file read under the file tools' containment, at most `cap` bytes.
+/// `Ok(None)` when there is no such entry. A link is followed only to another `.md` file, so
+/// `AGENTS.md -> .env` is never read.
+pub(crate) fn read_workspace_markdown(
+    root: &Path,
+    protected: &[PathBuf],
+    rel: &str,
+    cap: usize,
+) -> Result<Option<String>, String> {
+    match fs::symlink_metadata(root.join(rel)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => {
+            let path = resolve(root, protected, rel)?;
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            {
+                return Err(format!("`{rel}` does not resolve to a .md file"));
+            }
+            read_checked(&path, cap as u64, |_| Ok(())).map(Some)
+        }
+    }
+}
+
+/// A FIFO or device (length 0, blocks forever) is refused before the open, which would itself
+/// block on a FIFO, and again on the handle. A file that grows cannot exceed the cap.
 fn read_text(path: &Path) -> Result<String, String> {
+    read_checked(path, READ_CAP as u64, |_| Ok(()))
+}
+
+/// Uncapped, for edits: stops at the first NUL byte (binary) or a Ctrl+C.
+fn read_whole(path: &Path, cancel: &CancelFlag) -> Result<String, String> {
+    read_checked(path, u64::MAX, |chunk| {
+        if cancel.is_cancelled() {
+            Err("cancelled")
+        } else if chunk.contains(&0) {
+            Err("binary file (contains NUL bytes)")
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn read_checked(
+    path: &Path,
+    cap: u64,
+    check: impl Fn(&[u8]) -> Result<(), &'static str>,
+) -> Result<String, String> {
     let io = |e: std::io::Error| format!("cannot read file ({:?})", e.kind());
-    let file = fs::File::open(path).map_err(io)?;
+    if !fs::metadata(path).map_err(io)?.is_file() {
+        return Err("not a regular file".into());
+    }
+    let mut file = fs::File::open(path).map_err(io)?;
     if !file.metadata().map_err(io)?.file_type().is_file() {
         return Err("not a regular file".into());
     }
     let mut bytes = Vec::new();
-    file.take(READ_CAP as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io)?;
-    if bytes.len() > READ_CAP {
-        return Err(format!("file too large (limit {READ_CAP} bytes)"));
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io(e)),
+        };
+        check(&chunk[..read])?;
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.len() as u64 > cap {
+            return Err(format!("file too large (limit {cap} bytes)"));
+        }
     }
     String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_owned())
 }
@@ -228,7 +304,16 @@ fn write_atomic_with(
         .write(true)
         .create_new(true)
         .open(&temp)
-        .and_then(|mut file| file.write_all(content.as_bytes()));
+        .and_then(|mut file| {
+            // Before the content, so a private file is never readable by others, even briefly.
+            #[cfg(unix)]
+            if let Ok(target) = fs::metadata(path) {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = target.permissions().mode() & 0o777;
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            file.write_all(content.as_bytes())
+        });
     written.and_then(|()| rename(&temp, path)).inspect_err(|_| {
         let _ = fs::remove_file(&temp);
     })
@@ -236,30 +321,79 @@ fn write_atomic_with(
 
 fn write_file(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
     let path = resolve(root, protected, arg(args, "path")?)?;
-    let content = arg(args, "content")?;
+    store(&path, arg(args, "content")?)
+}
+
+fn store(path: &Path, content: &str) -> Result<String, String> {
     let io = |e: std::io::Error| format!("cannot write file ({:?})", e.kind());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(io)?;
     }
-    write_atomic(&path, content).map_err(io)?;
+    write_atomic(path, content).map_err(io)?;
     Ok(format!("wrote {} bytes", content.len()))
 }
 
-fn edit_file(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
-    let path = resolve(root, protected, arg(args, "path")?)?;
-    let (old, new) = (arg(args, "old_string")?, arg(args, "new_string")?);
-    let text = read_text(&path)?;
+fn replace_once(text: &str, old: &str, new: &str) -> Result<String, String> {
     match text.matches(old).count() {
         _ if old.is_empty() => Err("old_string is empty".into()),
         0 => Err("old_string not found".into()),
-        1 => write_atomic(&path, &text.replacen(old, new, 1))
-            .map(|()| "edited 1 occurrence".to_owned())
-            .map_err(|e| format!("cannot write file ({:?})", e.kind())),
+        1 => Ok(text.replacen(old, new, 1)),
         n => Err(format!("old_string occurs {n} times; make it unique")),
     }
 }
 
-fn grep(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
+fn edit_file(
+    root: &Path,
+    protected: &[PathBuf],
+    args: &Value,
+    cancel: &CancelFlag,
+) -> Result<String, String> {
+    let path = resolve(root, protected, arg(args, "path")?)?;
+    let (old, new) = (arg(args, "old_string")?, arg(args, "new_string")?);
+    let edited = replace_once(&read_whole(&path, cancel)?, old, new)?;
+    store(&path, &edited).map(|_| EDITED.to_owned())
+}
+
+const WITHHELD: &str = "[name withheld]";
+
+/// A path the scanner flags would make `check_outbound` block the next request and end the run.
+fn shown_name(name: String) -> String {
+    if crate::scanner::scan(&name).is_empty() {
+        name
+    } else {
+        WITHHELD.into()
+    }
+}
+
+/// Joins listed names, withholding any that only trip the scanner next to their neighbours.
+fn join_names(names: &[String]) -> String {
+    let joined = names.join("\n");
+    let findings = crate::scanner::scan(&joined);
+    if findings.is_empty() {
+        return joined;
+    }
+    let mut start = 0;
+    let shown = names.iter().map(|name| {
+        let line = start..start + name.len();
+        start = line.end + 1;
+        let hit = findings
+            .iter()
+            .any(|f| f.span.start < line.end && line.start < f.span.end);
+        if hit {
+            WITHHELD
+        } else {
+            name.as_str()
+        }
+    });
+    shown.collect::<Vec<_>>().join("\n")
+}
+
+fn grep(
+    root: &Path,
+    protected: &[PathBuf],
+    args: &Value,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
     let pattern = arg(args, "pattern")?;
     if pattern.is_empty() {
         return Err("pattern is empty".into());
@@ -268,6 +402,9 @@ fn grep(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, Stri
     let mut hits: Vec<String> = Vec::new();
     let mut stack = vec![start];
     while let Some(path) = stack.pop() {
+        if cancelled() {
+            return Err("cancelled".into());
+        }
         if is_protected(protected, &path) {
             continue;
         }
@@ -276,10 +413,10 @@ fn grep(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, Stri
             break;
         }
         if path.is_dir() {
-            stack.extend(child_paths(&path).into_iter().rev());
+            stack.extend(child_paths(&path, cancelled)?.into_iter().rev());
         } else if let Ok(text) = read_text(&path) {
             let rel = path.strip_prefix(root).unwrap_or(&path);
-            let rel = rel.to_string_lossy().replace('\\', "/");
+            let rel = shown_name(escape_controls(&rel.to_string_lossy().replace('\\', "/")));
             for (n, line) in text
                 .lines()
                 .enumerate()
@@ -297,19 +434,98 @@ fn grep(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, Stri
     })
 }
 
-/// Sorted children, skipping symlinks and build/VCS directories.
-fn child_paths(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+/// One name per line: control characters and Unicode line breaks cannot forge extra entries.
+fn escape_controls(name: &str) -> String {
+    let escape = |c: char| match c {
+        c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+            c.escape_default().to_string()
+        }
+        c => c.to_string(),
     };
+    name.chars().map(escape).collect()
+}
+
+fn list_files(
+    root: &Path,
+    protected: &[PathBuf],
+    args: &Value,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    let dir = args["path"].as_str().unwrap_or(".");
+    let start = resolve(root, protected, dir)?;
+    let skipped = |part: Component| {
+        let part = part.as_os_str();
+        SKIPPED_DIRS.iter().any(|s| {
+            if cfg!(windows) {
+                part.eq_ignore_ascii_case(s)
+            } else {
+                part == *s
+            }
+        })
+    };
+    // Checked after resolving, so `..` and links cannot disguise where the walk starts.
+    if start
+        .strip_prefix(root)
+        .unwrap_or(&start)
+        .components()
+        .any(skipped)
+    {
+        return Err(format!(
+            "`{dir}` is not listed: .git, target and node_modules are skipped"
+        ));
+    }
+    // `child_paths` swallows errors, so a file or missing path would otherwise look empty.
+    fs::read_dir(&start).map_err(|e| format!("cannot list `{dir}` ({:?})", e.kind()))?;
+    let mut files: Vec<String> = Vec::new();
+    let mut stack = vec![start];
+    while let Some(path) = stack.pop() {
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        if is_protected(protected, &path) {
+            continue;
+        }
+        if path.is_dir() {
+            stack.extend(child_paths(&path, cancelled)?.into_iter().rev());
+        } else if files.len() == MAX_LIST_ENTRIES {
+            files.push(format!("... truncated at {MAX_LIST_ENTRIES} files"));
+            break;
+        } else {
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+            // Separators first: escaping adds backslashes of its own.
+            let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
+            files.push(shown_name(escape_controls(&rel)));
+        }
+    }
+    Ok(if files.is_empty() {
+        "no files".into()
+    } else {
+        join_names(&files)
+    })
+}
+
+/// Sorted children, skipping symlinks and build/VCS directories. Polls `cancelled` per entry, so a
+/// huge directory cannot hold off Ctrl+C.
+fn child_paths(dir: &Path, cancelled: &dyn Fn() -> bool) -> Result<Vec<PathBuf>, String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(Vec::new());
+    };
+    let mut stopped = false;
     let mut paths: Vec<PathBuf> = entries
+        .take_while(|_| {
+            stopped = cancelled();
+            !stopped
+        })
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
         .filter(|e| !SKIPPED_DIRS.iter().any(|s| e.file_name() == *s))
         .map(|e| e.path())
         .collect();
+    if stopped {
+        return Err("cancelled".into());
+    }
     paths.sort();
-    paths
+    Ok(paths)
 }
 
 /// Runs one tool call through the mode gate. Tool failures come back as `error: ...` text;
@@ -317,10 +533,15 @@ fn child_paths(dir: &Path) -> Vec<PathBuf> {
 pub fn execute(ctx: &mut ToolCtx, call: &ToolCall) -> Result<String, AppError> {
     let name = call.name.as_str();
     let mutating = matches!(name, "write_file" | "edit_file" | "shell");
-    if !mutating && !matches!(name, "read_file" | "grep") {
+    if !mutating && !matches!(name, "read_file" | "grep" | "list_files") {
         return Ok(format!("error: unknown tool `{name}`"));
     }
-    let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
+    // No argument is required, and some providers then send none at all.
+    let raw = match call.arguments.trim() {
+        "" if name == "list_files" => "{}",
+        _ => &call.arguments,
+    };
+    let Ok(args) = serde_json::from_str::<Value>(raw) else {
         return Ok("error: arguments are not valid JSON".into());
     };
     let mode = ctx.mode;
@@ -329,23 +550,33 @@ pub fn execute(ctx: &mut ToolCtx, call: &ToolCall) -> Result<String, AppError> {
             return Ok(format!("error: plan mode forbids {name}"));
         }
         // A shell command can do anything, so no mode skips its approval.
-        let needs_approval = mode == WorkMode::Manual || name == "shell";
-        if needs_approval && !approve(ctx, name, &args)? {
-            return Ok(format!("error: user denied {name}"));
+        if name == "shell" {
+            if let Some(why) = approve(ctx, name, &args)? {
+                return Ok(format!("error: {why}"));
+            }
+        } else if mode == WorkMode::Manual {
+            return approve_change(ctx, name, &args);
         }
     }
     let result = match name {
         "read_file" => read_file(ctx.root, ctx.protected, &args),
         "write_file" => write_file(ctx.root, ctx.protected, &args),
-        "edit_file" => edit_file(ctx.root, ctx.protected, &args),
-        "grep" => grep(ctx.root, ctx.protected, &args),
-        _ => shell(
+        "edit_file" => edit_file(ctx.root, ctx.protected, &args, ctx.cancel),
+        "grep" => grep(ctx.root, ctx.protected, &args, &|| {
+            ctx.cancel.is_cancelled()
+        }),
+        "list_files" => list_files(ctx.root, ctx.protected, &args, &|| {
+            ctx.cancel.is_cancelled()
+        }),
+        "shell" => shell(
             ctx.root,
             ctx.protected,
             &args,
             ctx.shell_timeout,
             ctx.cancel,
         ),
+        // Fail closed: an allowlisted name without an arm must never reach the shell.
+        _ => Err(format!("unknown tool `{name}`")),
     };
     Ok(result.unwrap_or_else(|message| format!("error: {message}")))
 }

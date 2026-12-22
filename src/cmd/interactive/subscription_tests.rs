@@ -4,6 +4,7 @@
 use std::io::Cursor;
 
 use super::*;
+use crate::auth::subscription::CliAdapter;
 use crate::auth::tests_subscription::{Behavior, Tmp, PLANT};
 use crate::auth::{AuthProviderId, AuthStatus};
 use crate::cmd::auth_subscription::Seams;
@@ -192,8 +193,33 @@ fn model_refuses_an_unentitled_model_and_no_turn_runs() {
     let input = format!("{CONNECT_CLI}/model mockprov/gpt-9\nhello\n/exit\n");
     let said = drive(&rig, &input);
     assert!(said.err.contains("not entitled"), "{}", said.err);
-    assert!(said.err.contains("no model selected"), "{}", said.err);
-    assert!(!calls(&rig).contains("turn"), "{}", calls(&rig));
+    // The model activated by /connect stays; the refused one never reaches the CLI.
+    assert!(!calls(&rig).contains("gpt-9"), "{}", calls(&rig));
+    assert!(
+        calls(&rig).contains("turn --model mock-a"),
+        "{}",
+        calls(&rig)
+    );
+}
+
+#[test]
+fn connect_activates_the_first_entitled_model_so_chat_works_at_once() {
+    let rig = Rig::new(&Behavior::Reply("ok", 0));
+    let said = drive(&rig, &format!("{CONNECT_CLI}hello\n/exit\n"));
+    assert!(
+        said.err.contains("active model: mockprov/mock-a"),
+        "{}",
+        said.err
+    );
+    assert!(
+        calls(&rig).contains("turn --model mock-a"),
+        "{}",
+        calls(&rig)
+    );
+    assert!(
+        !rig.paths().config_file.exists(),
+        "the saved default was written"
+    );
 }
 
 #[test]
@@ -244,4 +270,34 @@ fn connect_models_refresh_model_then_a_turn_is_one_flow() {
         "{}",
         calls(&rig)
     );
+}
+
+#[test]
+fn the_cli_picker_accepts_a_provider_id_or_alias_as_well_as_the_binary_name() {
+    static ANTHROPIC: CliAdapter = CliAdapter {
+        provider: "anthropic",
+        binary: "mockcli",
+        status_args: &["status"],
+        turn_args: &["turn"],
+        model_flag: Some("--model"),
+        signin: Some("mockcli login"),
+        models: &["mock-*"],
+        known: &["mock-a"],
+        login_file: None,
+    };
+    for answer in ["mockcli", "anthropic", "claude", "Claude"] {
+        let rig = Rig::new(&Behavior::Reply("ok", 0));
+        let seams = Seams {
+            adapters: std::slice::from_ref(&ANTHROPIC),
+            ..rig.seams()
+        };
+        let input = format!("/connect\nsubscription\n{answer}\n/exit\n");
+        let said = drive_with(&rig, &seams, &input);
+        assert!(
+            said.out.contains("connected anthropic/default"),
+            "{answer}: {} {}",
+            said.out,
+            said.err
+        );
+    }
 }

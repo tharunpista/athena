@@ -1409,3 +1409,20 @@ fn a_403_on_the_listing_rejects_the_provider() {
         "{err}"
     );
 }
+
+#[test]
+fn a_cached_model_id_with_control_or_bidi_characters_is_dropped_on_load() {
+    let home = TempHome::new("hostile-id");
+    let path = cache_path(&home.0);
+    let models = ["a\u{1b}[2J", "ok", "b\u{202e}"].map(verified).to_vec();
+    Cache::default()
+        .put(key("sk-one"), models, 100)
+        .save(&path)
+        .unwrap();
+    let ids: Vec<String> = Cache::load(&path)
+        .models(&key("sk-one"))
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ids, ["ok"]);
+}

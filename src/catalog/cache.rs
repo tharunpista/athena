@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{transition, ModelEntry, State};
+use crate::display::is_hidden;
 use crate::scanner::FingerprintKey;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -103,8 +104,12 @@ impl Cache {
             Err(e) => return Err(e),
         };
         let unusable = || io::Error::new(io::ErrorKind::InvalidData, "unusable model cache");
-        let cache: Self = serde_json::from_str(&text).map_err(|_| unusable())?;
+        let mut cache: Self = serde_json::from_str(&text).map_err(|_| unusable())?;
         if cache.schema == SCHEMA_VERSION {
+            // A file written before IDs were filtered at parse time, or edited since.
+            for entry in &mut cache.entries {
+                entry.models.retain(|m| !m.id.chars().any(is_hidden));
+            }
             Ok(Some(cache))
         } else {
             Err(unusable())

@@ -15,6 +15,8 @@ const KILLED_GRACE: Duration = Duration::from_millis(300);
 const MIN_WAIT: Duration = Duration::from_millis(50);
 /// The most stdout `run_program` keeps: a child that writes more is killed, not truncated.
 const PROGRAM_STDOUT_CAP: usize = 1024 * 1024;
+/// The most stderr `run_program` keeps; the rest of a noisy stream is read and discarded.
+const STDERR_CAP: usize = 16 * 1024;
 
 /// Output read so far from one pipe; `done` fires when the pipe closed.
 struct Captured {
@@ -184,10 +186,14 @@ pub(super) fn shell(
     }
 }
 
-/// A program that ran to its end: exit code (none when a signal ended it) and its stdout.
+/// A program that ran to its end: exit code (none when a signal ended it), its stdout, and its
+/// stderr up to `STDERR_CAP` bytes. `stderr_truncated` says the stream
+/// was cut short: by the cap, or because the pipe was still open when the grace ran out.
 pub(crate) struct Finished {
     pub code: Option<i32>,
     pub stdout: String,
+    pub stderr: String,
+    pub stderr_truncated: bool,
 }
 
 /// Why a program did not finish. Carries no output: it is never echoed.
@@ -200,8 +206,10 @@ pub(crate) enum Interrupted {
 }
 
 /// Runs `command` directly (never through a shell) with the credential-bearing variables
-/// scrubbed, `input` on stdin, stderr discarded, and the whole process tree killed on timeout,
-/// cancel or more than `PROGRAM_STDOUT_CAP` bytes of stdout. The caller picks the program and its fixed arguments.
+/// scrubbed, `input` on stdin, and the whole process tree killed on timeout, cancel or more than
+/// `PROGRAM_STDOUT_CAP` bytes of stdout. Stderr is kept up to `STDERR_CAP` bytes and the rest is
+/// read and dropped, so a noisy child cannot grow memory or block. The caller picks the program
+/// and its fixed arguments.
 pub(crate) fn run_program(
     mut command: Command,
     input: String,
@@ -217,10 +225,12 @@ pub(crate) fn run_program(
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| Interrupted::Failed)?;
-    let (Some(mut stdin), Some(pipe)) = (child.stdin.take(), child.stdout.take()) else {
+    let (Some(mut stdin), Some(pipe), Some(err_pipe)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
         kill_tree(&mut child);
         return Err(Interrupted::Failed);
     };
@@ -229,16 +239,23 @@ pub(crate) fn run_program(
         let _ = stdin.write_all(input.as_bytes());
     });
     let stdout = Captured::drain(pipe, PROGRAM_STDOUT_CAP);
+    let stderr = Captured::drain(err_pipe, STDERR_CAP);
     let stop = || cancel.is_cancelled() || stdout.overflowed();
     match wait_for(&mut child, timeout, stop) {
         Ok(status) => {
+            // One deadline for both pipes, so two held pipes cost one grace.
+            let deadline = Instant::now() + PIPE_GRACE;
             let text = stdout.collect(PIPE_GRACE).0;
             if stdout.overflowed() {
                 return Err(Interrupted::Overflow);
             }
+            let (errors, complete) =
+                stderr.collect(deadline.saturating_duration_since(Instant::now()));
             Ok(Finished {
                 code: status.code(),
                 stdout: text,
+                stderr: errors,
+                stderr_truncated: !complete || stderr.overflowed(),
             })
         }
         // `stop` fired without a cancel, so it was the output cap.

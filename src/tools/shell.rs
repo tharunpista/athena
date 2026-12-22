@@ -47,6 +47,14 @@ const ALLOWED_ENV: &[&str] = &[
     "LANG",
     "LC_ALL",
     "TERM",
+    // Where an official CLI keeps its sign-in. Directories only: no key, token or secret variable
+    // is listed, and `ATHENA_*` is never listed.
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GEMINI_CLI_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
 ];
 
 /// Windows variable names are case-insensitive (`Path` is `PATH`); elsewhere they are exact.
@@ -219,7 +227,7 @@ pub(super) fn shell_blocked(
 }
 
 /// Strips the `\\?\` verbatim prefix `canonicalize` adds on Windows; cmd.exe mishandles it.
-pub(super) fn plain_dir(root: &Path) -> PathBuf {
+pub(crate) fn plain_dir(root: &Path) -> PathBuf {
     let text = root.to_string_lossy();
     match text.strip_prefix(r"\\?\") {
         Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
