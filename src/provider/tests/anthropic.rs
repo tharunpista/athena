@@ -93,10 +93,12 @@ fn the_built_system_prompt_becomes_the_top_level_system_field() {
     let prompt = crate::prompt::system_prompt(
         std::path::Path::new("no-such-workspace"),
         &[],
-        (crate::cli::WorkMode::Plan, true),
+        (crate::cli::WorkMode::Plan, true, true),
         (&mut None, &mut Vec::new()),
     );
-    let sent = prompt.prepend(&json!([{"role": "user", "content": "hi"}]), true);
+    let sent = prompt
+        .prepend(&json!([{"role": "user", "content": "hi"}]))
+        .unwrap();
     let body = anthropic::request_body("m", &sent, None, 1, false).unwrap();
     assert!(body["system"].as_str().unwrap().contains("Athena"));
     assert_eq!(body["messages"], json!([{"role": "user", "content": "hi"}]));

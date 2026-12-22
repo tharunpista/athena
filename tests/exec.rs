@@ -40,6 +40,10 @@ impl Sandbox {
 
     /// Runs `athena` with the workspace as cwd and piped, empty stdin (not a terminal).
     fn run(&self, args: &[&str]) -> Output {
+        self.run_on_path(args, None)
+    }
+
+    fn run_on_path(&self, args: &[&str], path: Option<std::ffi::OsString>) -> Output {
         let home = self.root.join("home");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_athena"));
         cmd.args(args)
@@ -58,6 +62,10 @@ impl Sandbox {
             "ATHENA_MAX_TURNS",
         ] {
             cmd.env_remove(var);
+        }
+        cmd.env_remove("ANTHROPIC_API_KEY");
+        if let Some(path) = path {
+            cmd.env("PATH", path);
         }
         let child = cmd.spawn().expect("athena runs");
         child.wait_with_output().unwrap()
@@ -290,4 +298,45 @@ fn a_secret_in_agents_md_is_never_sent_and_the_run_continues() {
         err.contains("AGENTS.md left out") && !err.contains(&key),
         "{err}"
     );
+}
+
+/// The `exec` route is only known once the lease is taken, so this goes through the real binary.
+#[test]
+fn a_subscription_exec_neither_reads_nor_reports_agents_md() {
+    let sb = Sandbox::new("subagents", 1);
+    let bin = sb.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    #[cfg(windows)]
+    fs::write(
+        bin.join("claude.cmd"),
+        "@echo off\r\nif \"%1\"==\"auth\" exit /b 0\r\nfindstr \"^\" > nul\r\necho from-the-cli\r\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mock = bin.join("claude");
+        let script = "#!/bin/sh\n[ \"$1\" = auth ] && exit 0\ncat >/dev/null\necho from-the-cli\n";
+        fs::write(&mock, script).unwrap();
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(sb.ws().join("AGENTS.md"), [0xff]).unwrap();
+    // The mock goes first, so a real `claude` on PATH is never started.
+    let rest = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(bin.clone()).chain(std::env::split_paths(&rest));
+    let path = std::env::join_paths(dirs).unwrap();
+
+    let connect = ["auth", "subscription", "connect", "anthropic", "personal"];
+    let out = sb.run_on_path(&connect, Some(path.clone()));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let exec = ["--model", "anthropic/claude-haiku-5-5", "exec", "hi"];
+    let out = sb.run_on_path(&exec, Some(path));
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(
+        text(&out.stdout).contains("from-the-cli"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(!err.contains("AGENTS.md"), "{err}");
 }
