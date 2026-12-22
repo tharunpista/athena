@@ -6,6 +6,7 @@ use std::io::Write;
 use serde_json::{json, Value};
 
 use crate::cancel::CancelFlag;
+use crate::display::{escape_json, is_hidden};
 use crate::error::AppError;
 use crate::provider::{ChatTurn, ToolCall};
 use crate::scanner;
@@ -24,8 +25,7 @@ fn printable(text: &str) -> String {
     let text = text.strip_suffix('\r').unwrap_or(&text);
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
-        let bidi = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        if bidi || (c.is_control() && c != '\n' && c != '\t') {
+        if is_hidden(c) && c != '\n' && c != '\t' {
             shown.extend(c.escape_unicode());
         } else {
             shown.push(c);
@@ -38,7 +38,7 @@ fn printable(text: &str) -> String {
 /// flushed so output streams.
 fn emit(out: &mut dyn Write, json_mode: bool, event: &Value) -> Result<(), AppError> {
     if json_mode {
-        writeln!(out, "{event}")?;
+        writeln!(out, "{}", escape_json(&event.to_string()))?;
     } else if let Some(text) = event["text"].as_str() {
         write!(out, "{}", printable(text))?;
     }

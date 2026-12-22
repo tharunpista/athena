@@ -953,3 +953,17 @@ fn a_probe_body_timeout_stays_a_timeout() {
     .unwrap_err();
     assert_eq!(err.kind, ErrorKind::Timeout);
 }
+
+#[test]
+fn a_model_id_with_control_or_bidi_characters_is_never_listed() {
+    let body = r#"{"data":[{"id":"ok/é-1"},{"id":"a\u001b[2J"},{"id":"b\u009b31m"},{"id":"c\n"},{"id":"d\u202e"},{"id":"e\u2066"}]}"#;
+    let (base, handle) = serve_once(http("200 OK", body));
+    assert_eq!(list_models(&base, None, 5).unwrap(), ["ok/é-1"]);
+    handle.join().unwrap();
+
+    let (base, handle) = serve_once(http("200 OK", body));
+    let agent = build_guarded_agent(5, true);
+    let route = Route::new(&agent, "ollama", &base).unwrap();
+    assert_eq!(probe_models(&route, None).unwrap(), ["ok/é-1"]);
+    handle.join().unwrap();
+}

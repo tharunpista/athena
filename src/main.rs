@@ -11,6 +11,7 @@ mod cli;
 mod cmd;
 mod config;
 mod credentials;
+mod display;
 mod error;
 mod provider;
 mod scanner;

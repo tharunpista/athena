@@ -597,3 +597,14 @@ fn json_mode_keeps_the_original_text() {
     assert_eq!(event["text"], saved);
     assert_eq!(saved, "\u{1b}[8m\r\n\u{202e}");
 }
+
+#[test]
+fn json_mode_escapes_c1_and_bidi_characters_without_changing_the_values() {
+    let hostile = "a\u{7f}\u{9b}31m\u{61c}\u{200e}\u{202e}\u{2066}\u{2069}é\u{4e2d}\\u{9b}\n";
+    let (shown, saved) = streamed(&[hostile], true);
+    let hidden = |line: &str| line.chars().any(crate::display::is_hidden);
+    assert!(!shown.lines().any(hidden), "{shown:?}");
+    let event: Value = serde_json::from_str(shown.lines().next().unwrap()).unwrap();
+    assert_eq!(event["text"], hostile);
+    assert_eq!(saved, hostile);
+}
