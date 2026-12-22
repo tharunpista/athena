@@ -244,6 +244,85 @@ fn unknown_slash_command_reports_on_stderr_without_model_call() {
 }
 
 #[test]
+fn a_skipped_agents_md_is_reported_once_per_session() {
+    let fx = Fixture::new("agentsonce");
+    std::fs::write(fx.dir.join("AGENTS.md"), [0xff]).unwrap();
+    let broker = CredentialBroker::new();
+    let settings = Settings {
+        broker: &broker,
+        root: &fx.dir,
+        mode: WorkMode::Manual,
+        max_turns: 4,
+        dir: &fx.dir,
+        id: "s1",
+        prior: Vec::new(),
+        cancel: &CancelFlag::new(),
+        connect: Some(fx.rig.connect()),
+        model: Some(test_model()),
+    };
+    // The containment check needs the canonical root that `run` passes in.
+    let root = fx.dir.canonicalize().unwrap();
+    let settings = Settings {
+        root: &root,
+        ..settings
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    run_loop(
+        &mut Cursor::new(b"one\ntwo\n".to_vec()),
+        &mut out,
+        &mut err,
+        settings,
+        |_, _, _| Ok(text_turn("ok")),
+        |_, _| Ok("ok".into()),
+    )
+    .unwrap();
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(err.matches("AGENTS.md left out").count(), 1, "{err}");
+}
+
+#[test]
+fn each_turn_sends_a_system_prompt_for_the_current_mode_and_never_saves_it() {
+    let fx = Fixture::new("system");
+    let broker = CredentialBroker::new();
+    let settings = Settings {
+        broker: &broker,
+        root: &fx.dir,
+        mode: WorkMode::Manual,
+        max_turns: 4,
+        dir: &fx.dir,
+        id: "s1",
+        prior: Vec::new(),
+        cancel: &CancelFlag::new(),
+        connect: Some(fx.rig.connect()),
+        model: Some(test_model()),
+    };
+    let sent = RefCell::new(Vec::new());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    run_loop(
+        &mut Cursor::new(b"one\n/mode plan\ntwo\n".to_vec()),
+        &mut out,
+        &mut err,
+        settings,
+        |_, messages, _| {
+            sent.borrow_mut().push(messages.clone());
+            Ok(text_turn("ok"))
+        },
+        |_, _| Ok("ok".into()),
+    )
+    .unwrap();
+    let sent = sent.into_inner();
+    assert_eq!(sent.len(), 2);
+    for (request, mode) in sent.iter().zip(["Mode: manual", "Mode: plan"]) {
+        assert_eq!(request[0]["role"], "system");
+        let system = request[0]["content"].as_str().unwrap();
+        assert!(system.contains(mode) && system.contains("Tool rules"));
+    }
+    assert_eq!(sent[1].as_array().unwrap().len(), 4);
+    assert_eq!(fx.saved().len(), 4);
+    assert!(fx.saved().iter().all(|m| m["role"] != "system"));
+}
+
+#[test]
 fn two_turns_persist_four_messages() {
     let o = drive("one\ntwo\n", vec![say("a"), say("b")], WorkMode::Auto);
     let roles: Vec<&str> = o
@@ -2100,7 +2179,7 @@ fn a_failed_turn_keeps_its_completed_steps_and_the_next_line_sends_them() {
     assert!(o.result.is_ok(), "the session stays open");
     assert!(o.stderr.contains("athena: boom"), "{}", o.stderr);
     let roles: Vec<_> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
-    assert_eq!(roles, ["user", "assistant", "tool", "user"]);
+    assert_eq!(roles, ["system", "user", "assistant", "tool", "user"]);
     assert_eq!(o.saved.len(), 5);
     assert_eq!(o.saved[2]["content"], "ok");
 }
@@ -2138,9 +2217,10 @@ fn a_rejected_request_says_nothing_was_saved_and_file_changes_remain() {
     let error = provider::ProviderError::new(provider::ErrorKind::ProviderInternal, "HTTP 413")
         .with_status(413, false);
     let (o, sent) = fail_after_a_step(&fx.dir, &fx.dir, error.into());
+    // The system message and the new line.
     assert_eq!(
         sent.len(),
-        1,
+        2,
         "the next line starts from the untouched transcript"
     );
     assert!(!o.stderr.contains("steps were saved"), "{}", o.stderr);
@@ -2149,6 +2229,111 @@ fn a_rejected_request_says_nothing_was_saved_and_file_changes_remain() {
         "{}",
         o.stderr
     );
+}
+
+#[test]
+fn old_tool_output_is_trimmed_from_what_is_sent_and_said_once() {
+    let fx = Fixture::new("trim");
+    let broker = CredentialBroker::new();
+    let big = "word ".repeat(30_000);
+    let mut prior = vec![serde_json::json!({"role": "user", "content": "start"})];
+    for id in ["a", "b", "c"] {
+        prior.push(
+            serde_json::json!({"role": "assistant", "content": null, "tool_calls": [
+            {"id": id, "type": "function", "function": {"name": "grep", "arguments": "{}"}}]}),
+        );
+        prior.push(serde_json::json!({"role": "tool", "tool_call_id": id, "content": big}));
+    }
+    let settings = Settings {
+        broker: &broker,
+        root: &fx.dir,
+        mode: WorkMode::Manual,
+        max_turns: 4,
+        dir: &fx.dir,
+        id: "s1",
+        prior,
+        cancel: &CancelFlag::new(),
+        connect: Some(fx.rig.connect()),
+        model: Some(test_model()),
+    };
+    let sent = RefCell::new(Vec::new());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    run_loop(
+        &mut Cursor::new(b"one\ntwo\n".to_vec()),
+        &mut out,
+        &mut err,
+        settings,
+        |_, messages, _| {
+            sent.borrow_mut().push(messages.clone());
+            Ok(text_turn("ok"))
+        },
+        |_, _| Ok("ok".into()),
+    )
+    .unwrap();
+    let sent = sent.into_inner();
+    assert_eq!(sent.len(), 2);
+    for request in &sent {
+        assert!(request[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("removed to save space"));
+        assert_eq!(request[3]["tool_call_id"], "a");
+        assert_eq!(request[7]["content"], big.as_str());
+    }
+    let saved = fx.saved();
+    assert_eq!(
+        saved
+            .iter()
+            .filter(|m| m["content"] == big.as_str())
+            .count(),
+        3
+    );
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(
+        err.matches("old tool output is now shortened").count(),
+        1,
+        "{err}"
+    );
+}
+
+#[test]
+fn a_broken_stderr_at_the_trim_notice_does_not_lose_the_turn() {
+    struct Broken;
+    impl std::io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let fx = Fixture::new("trim-broken");
+    let broker = CredentialBroker::new();
+    let big = "word ".repeat(60_000);
+    let prior =
+        vec![serde_json::json!({"role": "tool", "tool_call_id": "a", "content": big.as_str()})];
+    let settings = Settings {
+        broker: &broker,
+        root: &fx.dir,
+        mode: WorkMode::Manual,
+        max_turns: 4,
+        dir: &fx.dir,
+        id: "s1",
+        prior,
+        cancel: &CancelFlag::new(),
+        connect: Some(fx.rig.connect()),
+        model: Some(test_model()),
+    };
+    let result = run_loop(
+        &mut Cursor::new(b"one\n".to_vec()),
+        &mut Vec::new(),
+        &mut Broken,
+        settings,
+        |_, _, _| Ok(text_turn("ok")),
+        |_, _| Ok("ok".into()),
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(fx.saved().len(), 3);
 }
 
 #[test]

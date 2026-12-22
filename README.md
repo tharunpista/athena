@@ -142,6 +142,10 @@ athena exec -m openai/gpt-4o "explain what src/main.rs does"
 ```
 
 Continue the last conversation with `athena --resume`.
+In a long session, old tool output is left out of requests to fit the model (the saved session keeps it).
+
+An `AGENTS.md` in your project folder (up to 32 KiB) is sent to the model as project instructions.
+It is not sent on a CLI subscription, where the vendor CLI reads its own project files.
 
 ### Approval modes
 

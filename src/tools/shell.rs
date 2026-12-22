@@ -227,7 +227,7 @@ pub(super) fn shell_blocked(
 }
 
 /// Strips the `\\?\` verbatim prefix `canonicalize` adds on Windows; cmd.exe mishandles it.
-pub(super) fn plain_dir(root: &Path) -> PathBuf {
+pub(crate) fn plain_dir(root: &Path) -> PathBuf {
     let text = root.to_string_lossy();
     match text.strip_prefix(r"\\?\") {
         Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
