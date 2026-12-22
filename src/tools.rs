@@ -304,7 +304,16 @@ fn write_atomic_with(
         .write(true)
         .create_new(true)
         .open(&temp)
-        .and_then(|mut file| file.write_all(content.as_bytes()));
+        .and_then(|mut file| {
+            // Before the content, so a private file is never readable by others, even briefly.
+            #[cfg(unix)]
+            if let Ok(target) = fs::metadata(path) {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = target.permissions().mode() & 0o777;
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            file.write_all(content.as_bytes())
+        });
     written.and_then(|()| rename(&temp, path)).inspect_err(|_| {
         let _ = fs::remove_file(&temp);
     })

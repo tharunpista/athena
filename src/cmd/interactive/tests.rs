@@ -2194,7 +2194,9 @@ fn a_failed_progress_save_reports_both_errors() {
     assert!(o.stderr.contains("athena: boom"), "{}", o.stderr);
     assert!(o.stderr.contains("progress not saved"), "{}", o.stderr);
     assert!(!o.stderr.contains("steps were saved"), "{}", o.stderr);
-    // The next turn's own save fails as it always has, ending the loop with that error.
+    // The next turn succeeds, but its save fails too: said, and the session stays open.
+    assert_eq!(o.stderr.matches("not saved").count(), 2, "{}", o.stderr);
+    // The last try, at exit, still fails: the work is lost, so the exit status says so.
     assert!(o.result.is_err());
 }
 

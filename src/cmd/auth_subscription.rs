@@ -160,6 +160,11 @@ pub(super) fn connect_cli(
             )?;
             Ok(false)
         }
+        // The CLI timed out or would not start: no reason to end the session.
+        Err(e @ AppError::Runtime(_)) => {
+            writeln!(err, "athena: {e}")?;
+            Ok(false)
+        }
         Err(e) => Err(e),
     }
 }

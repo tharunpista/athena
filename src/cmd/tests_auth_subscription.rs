@@ -477,3 +477,20 @@ fn message_content_cannot_make_the_cli_attach_a_file() {
         assert!(prompt[at + 1..].starts_with(' '), "{prompt:?}");
     }
 }
+
+#[test]
+fn a_misbehaving_cli_at_connect_is_reported_without_ending_the_session() {
+    let rig = Rig::new(&Behavior::FloodThenExit);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let connected = super::auth_subscription::connect_cli(
+        &rig.paths(),
+        &rig.seams(),
+        &MOCK,
+        (&mut out, &mut err),
+    )
+    .unwrap();
+    assert!(!connected);
+    let err = String::from_utf8(err).unwrap();
+    assert!(err.contains("too much output"), "{err}");
+    assert!(rig.record().is_none());
+}

@@ -137,6 +137,22 @@ fn a_failing_rename_leaves_the_original_file_and_no_temp_file() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+#[test]
+fn an_overwritten_file_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = workspace("keep-mode");
+    for mode in [0o755, 0o600, 0o444] {
+        let file = root.join(format!("f{mode:o}"));
+        fs::write(&file, "old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        write_atomic(&file, "new").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        let now = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(now, mode, "{now:o} is not {mode:o}");
+    }
+}
+
 /// The name `write_atomic` used before temp names were random.
 fn old_predictable_temp(root: &Path, name: &str) -> PathBuf {
     root.join(format!(".{name}.athena-tmp-{}", std::process::id()))

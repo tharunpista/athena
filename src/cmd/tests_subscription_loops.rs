@@ -349,6 +349,7 @@ fn a_resumed_long_session_is_trimmed_before_it_reaches_the_vendor_cli() {
     let prior = vec![
         serde_json::json!({"role": "user", "content": "start"}),
         serde_json::json!({"role": "tool", "tool_call_id": "a", "content": old}),
+        serde_json::json!({"role": "assistant", "content": null, "tool_calls": [{"id": "b"}]}),
         serde_json::json!({"role": "tool", "tool_call_id": "b", "content": new}),
     ];
     let target = Target {

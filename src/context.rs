@@ -31,7 +31,8 @@ fn size(value: &Value) -> usize {
 }
 
 /// `messages` cut down towards `budget`, and whether anything was cut. Old tool results become a
-/// stub, oldest first and only as many as needed; the newest keeps its beginning and end. Nothing
+/// stub, oldest first and only as many as needed. Those of the newest step, which the model has not
+/// seen yet, are never stubbed: they share the room left, each keeping its beginning and end. Nothing
 /// else changes, so a request that is still too large is sent as it is.
 pub fn fit(mut messages: Value, budget: usize) -> (Value, bool) {
     let mut total = size(&messages);
@@ -39,17 +40,17 @@ pub fn fit(mut messages: Value, budget: usize) -> (Value, bool) {
     if total <= budget {
         return (messages, cut);
     }
-    let mut results: Vec<&mut Value> = messages
+    let list = messages.as_array().map_or(&[][..], Vec::as_slice);
+    let newest_step = list.iter().rposition(|m| m["tool_calls"].is_array());
+    let (old, mut newest): (Vec<_>, Vec<_>) = messages
         .as_array_mut()
         .into_iter()
         .flatten()
-        .filter(|m| m["role"] == "tool" && m["content"].is_string())
-        .map(|m| &mut m["content"])
-        .collect();
-    let Some(newest) = results.pop() else {
-        return (messages, cut);
-    };
-    for content in results {
+        .enumerate()
+        .filter(|(_, m)| m["role"] == "tool" && m["content"].is_string())
+        .map(|(at, m)| (at, &mut m["content"]))
+        .partition(|(at, _)| Some(*at) < newest_step);
+    for (_, content) in old {
         if total <= budget {
             break;
         }
@@ -60,12 +61,22 @@ pub fn fit(mut messages: Value, budget: usize) -> (Value, bool) {
             cut = true;
         }
     }
-    // Never stubbed: the model would only run the same call again.
-    let len = size(newest);
-    let room = budget.saturating_sub(total - len).max(MIN_KEPT);
-    if total > budget && len > room {
-        *newest = shorten(newest.as_str().unwrap_or_default(), room).into();
-        cut = true;
+    if total <= budget {
+        return (messages, cut);
+    }
+    // Smallest first, so what a short result does not use goes to the longer ones.
+    newest.sort_by_key(|(_, content)| size(content));
+    let new: usize = newest.iter().map(|(_, content)| size(content)).sum();
+    let mut room = budget.saturating_sub(total - new);
+    let mut left = newest.len();
+    for (_, content) in newest {
+        let share = (room / left).max(MIN_KEPT);
+        if size(content) > share {
+            *content = shorten(content.as_str().unwrap_or_default(), share).into();
+            cut = true;
+        }
+        room = room.saturating_sub(size(content));
+        left -= 1;
     }
     (messages, cut)
 }
@@ -182,6 +193,30 @@ mod tests {
             assert!(big.starts_with(head) && big.ends_with(tail));
             assert_only_results_changed(&before, &after);
         }
+    }
+
+    /// One assistant message that asked for every result at once, after an older step.
+    #[test]
+    fn results_the_model_has_not_seen_are_shortened_never_stubbed() {
+        let mut before = transcript(&[text(10_000)]);
+        let list = before.as_array_mut().unwrap();
+        list.push(json!({"role": "assistant", "content": null, "tool_calls": [
+            {"id": "a"}, {"id": "b"}, {"id": "c"}]}));
+        let big = |name: &str| format!("{name}-BEGIN {} {name}-END", text(30_000));
+        for (id, content) in [("a", big("a")), ("b", "small".into()), ("c", big("c"))] {
+            list.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
+        }
+        let (after, cut) = fit(before.clone(), 40_000);
+        assert!(cut);
+        let kept = results(&after);
+        assert_eq!((kept[0], kept[2]), (STUB, "small"));
+        for (result, name) in [(kept[1], "a"), (kept[3], "c")] {
+            assert!(result.starts_with(&format!("{name}-BEGIN")), "{name}");
+            assert!(result.ends_with(&format!("{name}-END")), "{name}");
+            assert!(result.len() > 18_000, "{name}: {}", result.len());
+        }
+        assert!(size(&after) <= 40_000, "{}", size(&after));
+        assert_only_results_changed(&before, &after);
     }
 
     #[test]

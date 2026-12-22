@@ -286,8 +286,8 @@ fn chat_turn(
                     )?,
                     Err(e) => writeln!(err, "athena: progress not saved: {e}")?,
                 }
-            } else {
-                saved?;
+            } else if let Err(e) = saved {
+                writeln!(err, "athena: this turn was not saved: {e}")?;
             }
             *transcript = outcome.messages;
             // The session stays open: the completed turns are saved and the user can carry on.
