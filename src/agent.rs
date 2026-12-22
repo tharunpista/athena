@@ -16,13 +16,31 @@ fn push(messages: &mut Value, message: Value) {
     }
 }
 
-/// `--json` writes one event per line; text mode writes only model text. Always flushed so
-/// output streams.
+/// Model text goes to a terminal, where it could hide or recolour a later prompt: control and
+/// bidi characters are shown, not obeyed. Works per character, so splitting a delta changes nothing.
+fn printable(text: &str) -> String {
+    // A `\r` ending a delta is dropped: its `\n` may open the next one.
+    let text = text.replace("\r\n", "\n");
+    let text = text.strip_suffix('\r').unwrap_or(&text);
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        let bidi = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if bidi || (c.is_control() && c != '\n' && c != '\t') {
+            shown.extend(c.escape_unicode());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
+/// `--json` writes one event per line; text mode writes only model text, made `printable`. Always
+/// flushed so output streams.
 fn emit(out: &mut dyn Write, json_mode: bool, event: &Value) -> Result<(), AppError> {
     if json_mode {
         writeln!(out, "{event}")?;
     } else if let Some(text) = event["text"].as_str() {
-        write!(out, "{text}")?;
+        write!(out, "{}", printable(text))?;
     }
     out.flush()?;
     Ok(())
@@ -69,10 +87,17 @@ pub struct Outcome {
     pub failure: Option<AppError>,
 }
 
+/// The provider refused the request itself (malformed or too large), so saving what was in it
+/// would make every later request fail the same way.
+fn rejected_request(error: &AppError) -> bool {
+    matches!(error, AppError::Provider(e) if matches!(e.status, Some(400 | 413 | 422)))
+}
+
 const FAILED_CALL: &str = "error: this tool call failed and the turn was aborted";
 const SKIPPED_CALL: &str = "error: not run, the turn was aborted";
 
-/// Gives every call of the last assistant message a result, so the transcript can be continued.
+/// Marks every call of the last assistant message that has no result as not run, so the transcript
+/// can be continued.
 fn answer_open_calls(messages: &mut Vec<Value>) {
     let Some(at) = messages.iter().rposition(|m| m["role"] == "assistant") else {
         return;
@@ -82,16 +107,20 @@ fn answer_open_calls(messages: &mut Vec<Value>) {
         .skip(answered)
         .map(|call| call["id"].clone())
         .collect();
-    for (i, id) in open.into_iter().enumerate() {
-        let content = if i == 0 { FAILED_CALL } else { SKIPPED_CALL };
-        messages.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
+    for id in open {
+        messages.push(json!({"role": "tool", "tool_call_id": id, "content": SKIPPED_CALL}));
     }
 }
 
 /// What a failed run may save: the steps from `start` on, cut before the first one holding
 /// something the scanner blocks. `None` when no tool step would remain.
 fn completed_steps(mut messages: Vec<Value>, start: usize) -> Option<Vec<Value>> {
-    let has_step = |list: &[Value]| list.iter().skip(start).any(|m| m["role"] == "tool");
+    // A call that only failed is not a completed step.
+    let has_step = |list: &[Value]| {
+        list.iter()
+            .skip(start)
+            .any(|m| m["role"] == "tool" && m["content"] != FAILED_CALL)
+    };
     if !has_step(&messages) {
         return None;
     }
@@ -137,7 +166,7 @@ pub fn run(
             failure: None,
         }),
         Err(e @ (AppError::Cancelled | AppError::BrokenPipe)) => Err(e),
-        Err(e) if cancel.is_cancelled() => Err(e),
+        Err(e) if cancel.is_cancelled() || rejected_request(&e) => Err(e),
         Err(e) => match completed_steps(messages, start) {
             Some(messages) => Ok(Outcome {
                 messages,
@@ -173,8 +202,11 @@ fn drive(
             if !json_mode && !turn.text.is_empty() {
                 writeln!(out)?;
             }
+            // Saved and resent with every later turn, so it is scanned like any request.
+            let answer = assistant_message(&turn);
+            scanner::check_outbound(&answer)?;
             emit(out, json_mode, &json!({"type": "done"}))?;
-            push(messages, assistant_message(&turn));
+            push(messages, answer);
             return Ok(false);
         }
         if turn_number == max_turns {
@@ -187,7 +219,11 @@ fn drive(
             check(cancel)?;
             let event = json!({"type": "tool_call", "name": call.name, "id": call.id});
             emit(out, json_mode, &event)?;
-            let result = run_tool(call)?;
+            let result = run_tool(call).inspect_err(|_| {
+                let failed =
+                    json!({"role": "tool", "tool_call_id": call.id, "content": FAILED_CALL});
+                push(messages, failed);
+            })?;
             let ok = !result.starts_with("error:");
             // Recorded before it is reported: the tool has run even if the report fails.
             let message = json!({"role": "tool", "tool_call_id": call.id, "content": result});

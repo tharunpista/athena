@@ -453,3 +453,147 @@ fn cancel_and_broken_pipe_after_a_step_still_return_bare_errors() {
     );
     assert!(matches!(result, Err(AppError::Runtime(_))));
 }
+
+fn http_error(status: u16) -> AppError {
+    crate::provider::ProviderError::new(crate::provider::ErrorKind::ProviderInternal, "HTTP")
+        .with_status(status, false)
+        .into()
+}
+
+#[test]
+fn a_rejected_request_after_a_step_saves_nothing() {
+    for status in [400, 413, 422] {
+        let result = scripted(
+            vec![Ok(calls_turn(&["c1"])), Err(http_error(status))],
+            vec![Ok("one")],
+        );
+        assert!(matches!(result, Err(AppError::Provider(_))), "{status}");
+    }
+    for status in [429, 500] {
+        let turns = vec![Ok(calls_turn(&["c1"])), Err(http_error(status))];
+        let outcome = scripted(turns, vec![Ok("one")]).unwrap();
+        assert!(outcome.failure.is_some(), "{status}");
+    }
+}
+
+fn answer(text: &str) -> Result<ChatTurn, AppError> {
+    Ok(text_turn(text))
+}
+
+#[test]
+fn a_final_answer_holding_a_secret_is_not_saved() {
+    let turns = vec![Ok(calls_turn(&["c1"])), answer(KEY_RESULT)];
+    let outcome = scripted(turns, vec![Ok("one")]).unwrap();
+    assert!(outcome
+        .failure
+        .as_ref()
+        .unwrap()
+        .to_string()
+        .contains("blocked"));
+    assert_eq!(
+        added(&outcome),
+        [("user", "go"), ("assistant", ""), ("tool", "one")]
+    );
+    assert!(scripted(vec![answer(KEY_RESULT)], vec![]).is_err());
+
+    let mut out = Vec::new();
+    let result = run(
+        Vec::new(),
+        "go",
+        (3, true),
+        &CancelFlag::new(),
+        &mut out,
+        |_, _| answer(KEY_RESULT),
+        |_| Ok(String::new()),
+    );
+    assert!(result.is_err());
+    assert!(!String::from_utf8(out).unwrap().contains("done"));
+}
+
+/// Fails once `needle` has been written.
+struct FailOn(&'static str, Vec<u8>);
+
+impl Write for FailOn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.1.extend_from_slice(buf);
+        if String::from_utf8_lossy(&self.1).contains(self.0) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_call_whose_announcement_failed_is_recorded_as_not_run() {
+    let mut ran = 0;
+    let outcome = run(
+        Vec::new(),
+        "go",
+        (3, true),
+        &CancelFlag::new(),
+        &mut FailOn("c2", Vec::new()),
+        |_, _| Ok(calls_turn(&["c1", "c2", "c3"])),
+        |_| {
+            ran += 1;
+            Ok("one".into())
+        },
+    )
+    .unwrap();
+    assert_eq!(ran, 1);
+    assert_eq!(outcome.messages[3]["content"], SKIPPED_CALL);
+    assert_eq!(outcome.messages[4]["content"], SKIPPED_CALL);
+}
+
+/// Streams `deltas` as one answer; returns what was written and the saved answer.
+fn streamed(deltas: &[&str], json_mode: bool) -> (String, String) {
+    let mut out = Vec::new();
+    let outcome = run(
+        Vec::new(),
+        "go",
+        (1, json_mode),
+        &CancelFlag::new(),
+        &mut out,
+        |_, on_delta| {
+            for delta in deltas {
+                on_delta(delta)?;
+            }
+            Ok(text_turn(&deltas.concat()))
+        },
+        |_| Ok(String::new()),
+    )
+    .unwrap();
+    let saved = outcome.messages[1]["content"].as_str().unwrap().to_owned();
+    (String::from_utf8(out).unwrap(), saved)
+}
+
+#[test]
+fn text_mode_shows_control_and_bidi_characters_instead_of_obeying_them() {
+    let deltas = [
+        "a\tb\n\u{1b}",
+        "[8m\u{7}\u{8}\u{7f}\u{9b}",
+        "\u{202e}\u{2066}\u{200f}é",
+    ];
+    let (shown, saved) = streamed(&deltas, false);
+    assert_eq!(
+        shown,
+        "a\tb\n\\u{1b}[8m\\u{7}\\u{8}\\u{7f}\\u{9b}\\u{202e}\\u{2066}\\u{200f}é\n"
+    );
+    assert_eq!(saved, deltas.concat());
+}
+
+#[test]
+fn text_mode_turns_crlf_into_newlines_and_shows_a_lone_carriage_return() {
+    let (shown, _) = streamed(&["a\r\nb\r", "\nc\rd"], false);
+    assert_eq!(shown, "a\nb\nc\\u{d}d\n");
+}
+
+#[test]
+fn json_mode_keeps_the_original_text() {
+    let (shown, saved) = streamed(&["\u{1b}[8m\r\n\u{202e}"], true);
+    let event: Value = serde_json::from_str(shown.lines().next().unwrap()).unwrap();
+    assert_eq!(event["text"], saved);
+    assert_eq!(saved, "\u{1b}[8m\r\n\u{202e}");
+}

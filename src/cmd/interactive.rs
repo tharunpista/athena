@@ -9,7 +9,7 @@ use clap::ValueEnum;
 use serde_json::Value;
 
 use super::auth_subscription::{self, Seams};
-use super::exec::open_session;
+use super::exec::{open_session, NOTHING_SAVED};
 use crate::agent;
 use crate::auth::policy::{Resolved, Route};
 use crate::auth::{AccountId, AuthType};
@@ -233,6 +233,7 @@ fn chat_turn(
         cancel: env.cancel,
         protected: &env.protected,
     };
+    let mut tools_ran = false;
     let result = agent::run(
         transcript.clone(),
         text,
@@ -240,15 +241,20 @@ fn chat_turn(
         env.cancel,
         out,
         |messages, on_delta| chat(target, messages, on_delta),
-        |call| tool(&mut ctx, call),
+        |call| tool(&mut ctx, call).inspect(|_| tools_ran = true),
     );
     match result {
         Ok(outcome) => {
             let saved = sessions::save_session(env.dir, env.id, &outcome.messages);
             if let Some(e) = outcome.failure {
                 writeln!(err, "athena: {e}")?;
-                if let Err(e) = saved {
-                    writeln!(err, "athena: progress not saved: {e}")?;
+                match saved {
+                    Ok(()) => writeln!(
+                        err,
+                        "athena: the turn failed; completed steps were saved, \
+                         except any step containing a blocked secret"
+                    )?,
+                    Err(e) => writeln!(err, "athena: progress not saved: {e}")?,
                 }
             } else {
                 saved?;
@@ -260,7 +266,12 @@ fn chat_turn(
             }
         }
         Err(e @ (AppError::BrokenPipe | AppError::Cancelled)) => return Err(e),
-        Err(e) => writeln!(err, "athena: {e}")?,
+        Err(e) => {
+            writeln!(err, "athena: {e}")?;
+            if tools_ran {
+                writeln!(err, "{NOTHING_SAVED}")?;
+            }
+        }
     }
     Ok(())
 }

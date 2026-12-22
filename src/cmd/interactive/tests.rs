@@ -2046,7 +2046,11 @@ fn a_persisted_revocation_keeps_the_key_away_from_the_broker_path() {
 }
 
 /// `one` runs a tool step and then the provider fails; `two` is answered normally.
-fn fail_after_a_step(dir: &std::path::Path, sessions_dir: &std::path::Path) -> (Out, Vec<Value>) {
+fn fail_after_a_step(
+    dir: &std::path::Path,
+    sessions_dir: &std::path::Path,
+    error: AppError,
+) -> (Out, Vec<Value>) {
     let rig = Rig::new(dir);
     let broker = CredentialBroker::new();
     let settings = Settings {
@@ -2062,7 +2066,7 @@ fn fail_after_a_step(dir: &std::path::Path, sessions_dir: &std::path::Path) -> (
         model: Some(test_model()),
     };
     let mut turns = tool_then_text("read_file", "{}");
-    turns[1] = Err(AppError::Runtime("boom".into()));
+    turns[1] = Err(error);
     turns.push(say("after"));
     let script = RefCell::new(VecDeque::from(turns));
     let sent = RefCell::new(Vec::new());
@@ -2092,7 +2096,7 @@ fn fail_after_a_step(dir: &std::path::Path, sessions_dir: &std::path::Path) -> (
 #[test]
 fn a_failed_turn_keeps_its_completed_steps_and_the_next_line_sends_them() {
     let fx = Fixture::new("keep-steps");
-    let (o, sent) = fail_after_a_step(&fx.dir, &fx.dir);
+    let (o, sent) = fail_after_a_step(&fx.dir, &fx.dir, AppError::Runtime("boom".into()));
     assert!(o.result.is_ok(), "the session stays open");
     assert!(o.stderr.contains("athena: boom"), "{}", o.stderr);
     let roles: Vec<_> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
@@ -2106,9 +2110,43 @@ fn a_failed_progress_save_reports_both_errors() {
     let fx = Fixture::new("save-fails");
     let blocked = fx.dir.join("not-a-dir");
     std::fs::write(&blocked, "x").unwrap();
-    let (o, _) = fail_after_a_step(&fx.dir, &blocked);
+    let (o, _) = fail_after_a_step(&fx.dir, &blocked, AppError::Runtime("boom".into()));
     assert!(o.stderr.contains("athena: boom"), "{}", o.stderr);
     assert!(o.stderr.contains("progress not saved"), "{}", o.stderr);
+    assert!(!o.stderr.contains("steps were saved"), "{}", o.stderr);
     // The next turn's own save fails as it always has, ending the loop with that error.
     assert!(o.result.is_err());
+}
+
+#[test]
+fn a_saved_failed_turn_says_what_was_kept() {
+    let fx = Fixture::new("says-saved");
+    let (o, _) = fail_after_a_step(&fx.dir, &fx.dir, AppError::Runtime("boom".into()));
+    assert!(
+        o.stderr.contains(
+            "athena: the turn failed; completed steps were saved, \
+             except any step containing a blocked secret\n"
+        ),
+        "{}",
+        o.stderr
+    );
+}
+
+#[test]
+fn a_rejected_request_says_nothing_was_saved_and_file_changes_remain() {
+    let fx = Fixture::new("rejected");
+    let error = provider::ProviderError::new(provider::ErrorKind::ProviderInternal, "HTTP 413")
+        .with_status(413, false);
+    let (o, sent) = fail_after_a_step(&fx.dir, &fx.dir, error.into());
+    assert_eq!(
+        sent.len(),
+        1,
+        "the next line starts from the untouched transcript"
+    );
+    assert!(!o.stderr.contains("steps were saved"), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("changes already made to files remain"),
+        "{}",
+        o.stderr
+    );
 }

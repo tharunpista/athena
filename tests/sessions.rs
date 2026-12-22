@@ -147,9 +147,12 @@ fn mock_server(responses: Vec<String>) -> (u16, JoinHandle<Vec<Value>>) {
             let mut body = vec![0u8; len];
             conn.read_exact(&mut body).unwrap();
             bodies.push(serde_json::from_slice(&body).unwrap());
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{response}"
-            );
+            // A scripted response may bring its own status line.
+            let reply = if response.starts_with("HTTP/") {
+                response
+            } else {
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{response}")
+            };
             conn.write_all(reply.as_bytes()).unwrap();
         }
         bodies
@@ -396,6 +399,15 @@ fn a_provider_error_after_a_tool_step_saves_the_step_and_can_be_resumed() {
     assert!(text(&out.stderr).contains("malformed data"));
     let id = session_id(&out);
     assert_eq!(session_lines(&sb, &id).len(), 3);
+    let saved_line = format!(
+        "athena: the turn failed; completed steps were saved to session {id}, \
+         except any step containing a blocked secret"
+    );
+    assert!(
+        text(&out.stderr).contains(&saved_line),
+        "{}",
+        text(&out.stderr)
+    );
     let flag = format!("--resume={id}");
     let next = sb.run(&["--model", "ollama/m", &flag, "exec", "again"]);
     assert_eq!(next.status.code(), Some(0), "{}", text(&next.stderr));
@@ -432,4 +444,25 @@ fn a_failed_progress_save_still_reports_the_original_error() {
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("malformed data"), "{stderr}");
     assert!(stderr.contains("progress not saved"), "{stderr}");
+    assert!(!stderr.contains("steps were saved"), "{stderr}");
+}
+
+#[test]
+fn a_rejected_request_after_a_tool_step_saves_nothing_and_says_so() {
+    let (port, server) = mock_server(vec![
+        tool_call_response("read_file", &json!({"path": "missing.txt"})),
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+    ]);
+    let sb = Sandbox::new("rejected", port);
+    let out = sb.run(&["--model", "ollama/m", "exec", "go"]);
+    server.join().unwrap();
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("HTTP 400"), "{stderr}");
+    assert!(
+        stderr.contains("changes already made to files remain"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("steps were saved"), "{stderr}");
+    sb.assert_only(&[]);
 }
