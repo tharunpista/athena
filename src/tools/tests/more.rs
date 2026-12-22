@@ -3,7 +3,10 @@
 use super::*;
 
 fn manual_prompt(command: &str, answer: &str) -> (String, String) {
-    let root = workspace("approval");
+    // Unique per call: these tests run in parallel.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let root = workspace(&format!("approval-{call}"));
     let (out, prompt) = run_with(
         &root,
         WorkMode::Manual,
@@ -38,7 +41,7 @@ fn approval_lists_every_line_and_states_the_count() {
 fn approval_renders_control_characters_visibly() {
     let (_, prompt) = manual_prompt("echo \u{1b}[2J\rhidden", "n\n");
     // The only raw escape is the prompt's own leading colour reset.
-    let prompt = prompt.strip_prefix("\x1b[0m").expect("reset").to_owned();
+    let prompt = prompt.strip_prefix("\x1b[0m\n").expect("reset").to_owned();
     assert!(
         !prompt.contains('\u{1b}') && !prompt.contains('\r'),
         "{prompt:?}"

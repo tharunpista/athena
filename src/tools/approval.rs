@@ -5,8 +5,9 @@ use super::*;
 
 use std::collections::HashSet;
 
-/// SGR reset, so colour or conceal left by streamed model text cannot disguise a prompt.
-const RESET: &str = "\x1b[0m";
+/// Starts every prompt: an SGR reset, so colour or conceal left by streamed model text cannot
+/// disguise it, and a new line, so that text cannot read as the beginning of it.
+const PROMPT_START: &str = "\x1b[0m\n";
 /// Blank runs this many columns wide (a tab counts 8) are shown as a count, because padding can
 /// soft-wrap text into what looks like another row of the prompt.
 const LONG_BLANK: usize = 32;
@@ -110,11 +111,26 @@ fn changed_lines<'a>(old: &'a str, new: &'a str) -> (usize, Vec<&'a str>, Vec<&'
     (head, a.split_off(head), b.split_off(head))
 }
 
+/// Tabs as the terminal draws them in a change line, which starts at column 4 (after `  - `).
+fn expand_tabs(text: &str) -> String {
+    let mut column = 4;
+    let mut out = String::new();
+    for c in text.chars() {
+        let (drawn, times) = match c {
+            '\t' => (' ', 8 - column % 8),
+            c => (c, 1),
+        };
+        out.extend(std::iter::repeat_n(drawn, times));
+        column += times;
+    }
+    out
+}
+
 /// True when an added line differs from every removed line yet reads like one of them on screen.
 fn look_alike(removed: &[&str], added: &[&str]) -> bool {
     // A missing final newline is marked on screen, so it counts as a visible difference.
     let shown = |line: &str| {
-        let text = visible(line, usize::MAX).0.trim_end().to_owned();
+        let text = expand_tabs(visible(line, usize::MAX).0.trim_end());
         (text, line.ends_with('\n'))
     };
     let raw: HashSet<&str> = removed.iter().copied().collect();
@@ -175,16 +191,18 @@ fn print_change(
     Ok((added.len(), removed.len(), look_alike(&removed, &added)))
 }
 
-fn prompt_text(name: &str, args: &Value) -> (String, usize) {
-    let (text, hidden) = visible(args["command"].as_str().unwrap_or(""), SHOWN_CHARS);
-    let lines = text.lines().count();
-    let body = if lines > 1 {
-        let listed: String = text.lines().map(|l| format!("\n  | {l}")).collect();
-        format!("({lines} lines){listed}\n")
-    } else {
-        format!("{text} ")
-    };
-    (format!("allow {name} {body}"), hidden)
+/// The lines shown above the question, the question itself, and how much did not fit.
+fn prompt_text(name: &str, args: &Value) -> (String, String, usize) {
+    let command = args["command"].as_str().unwrap_or("");
+    let (text, hidden) = visible(command, SHOWN_CHARS);
+    if !command.contains('\n') {
+        return (PROMPT_START.into(), format!("allow {name} {text} "), hidden);
+    }
+    // Named again at the question, because many lines can scroll the start out of view.
+    let question = format!("allow {name} ({} lines) ", command.lines().count());
+    let listed: String = text.lines().map(|l| format!("  | {l}\n")).collect();
+    let body = format!("{PROMPT_START}{}\n{listed}", question.trim_end());
+    (body, question, hidden)
 }
 
 /// Without a terminal the whole run is blocked.
@@ -202,28 +220,58 @@ fn require_terminal(ctx: &ToolCtx, name: &str) -> Result<(), AppError> {
     )))
 }
 
-/// `Ok(true)` only for `y`/`yes`, never when part of the text was `hidden` or after a Ctrl+C.
-fn ask(ctx: &mut ToolCtx, text: &str, hidden: usize) -> Result<bool, AppError> {
-    let note = match hidden {
-        0 => String::new(),
-        n => format!("[{n} characters hidden; this cannot be approved, it will be denied] "),
-    };
-    let printed = print(ctx, &format!("{text}{note}[y/N] "))?;
-    ctx.prompt.flush()?;
-    if !printed || hidden > 0 {
-        return Ok(false);
+/// Prints `body`, discards input typed before this moment, then asks `question`. Returns `None`
+/// only for `y`/`yes` typed after it, else why the call is refused. Never approves when part of
+/// the text was `hidden` or after a Ctrl+C.
+fn ask(
+    ctx: &mut ToolCtx,
+    name: &str,
+    (body, question): (&str, &str),
+    hidden: usize,
+) -> Result<Option<String>, AppError> {
+    let denied = Some(format!("user denied {name}"));
+    if !print(ctx, body)? {
+        return Ok(denied);
     }
+    if hidden > 0 {
+        let note =
+            format!("[{hidden} characters hidden; this cannot be approved, it will be denied] ");
+        print(ctx, &format!("{question}{note}[y/N] "))?;
+        ctx.prompt.flush()?;
+        return Ok(denied);
+    }
+    ctx.prompt.flush()?;
+    // Only now, so nothing typed while a long change scrolled past can answer.
+    match ctx.reader.discard_pending() {
+        Ok(false) => {}
+        Ok(true) => {
+            print(ctx, "[input typed before this question was discarded]\n")?;
+        }
+        Err(e) => {
+            let why = format!("cannot discard earlier input ({e})");
+            print(ctx, &format!("{why}; {name} denied\n"))?;
+            return Ok(Some(format!("{why}, so {name} was denied")));
+        }
+    }
+    if !print(ctx, &format!("{question}[y/N] "))? {
+        return Ok(denied);
+    }
+    ctx.prompt.flush()?;
     let mut line = String::new();
     ctx.reader.read_line(&mut line)?;
     let yes = matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-    Ok(yes && !ctx.cancel.is_cancelled())
+    Ok(denied.filter(|_| !yes || ctx.cancel.is_cancelled()))
 }
 
-/// Approval for a shell command.
-pub(super) fn approve(ctx: &mut ToolCtx, name: &str, args: &Value) -> Result<bool, AppError> {
+/// Approval for a shell command: `None` when approved, else why not.
+pub(super) fn approve(
+    ctx: &mut ToolCtx,
+    name: &str,
+    args: &Value,
+) -> Result<Option<String>, AppError> {
     require_terminal(ctx, name)?;
-    let (text, hidden) = prompt_text(name, args);
-    ask(ctx, &format!("{RESET}{text}"), hidden)
+    let (body, question, hidden) = prompt_text(name, args);
+    ask(ctx, name, (&body, &question), hidden)
 }
 
 /// The text now at a resolved path, `None` when nothing is there.
@@ -293,7 +341,7 @@ pub(super) fn approve_change(
         Err(why) => {
             print(
                 ctx,
-                &format!("{RESET}cannot show {shown}: {why}; {name} denied\n"),
+                &format!("{PROMPT_START}cannot show {shown}: {why}; {name} denied\n"),
             )?;
             return error(format!("cannot show `{rel}` ({why}), so {name} was denied"));
         }
@@ -303,22 +351,22 @@ pub(super) fn approve_change(
         Err(message) => return error(message),
     };
     let tag = if old.is_none() { " (new file)" } else { "" };
-    print(ctx, &format!("{RESET}{name} {shown}{tag}\n"))?;
+    print(ctx, &format!("{PROMPT_START}{name} {shown}{tag}\n"))?;
     let (added, removed, alike) = print_change(ctx, old.as_deref(), &new)?;
     let note = if alike {
         "note: some removed and added lines look the same but differ (a real control character \
-         against its escape text, or trailing blanks)\n"
+         against its escape text, tabs against spaces, or trailing blanks)\n"
     } else {
         ""
     };
     // The summary comes last, so it is still on screen after a long change scrolls by.
     let question = format!("{note}allow {name} {shown} (+{added} -{removed}) ");
-    let yes = ask(ctx, &question, 0)?;
+    let refused = ask(ctx, name, ("", &question), 0)?;
     if ctx.cancel.is_cancelled() {
         return error("cancelled".into());
     }
-    if !yes {
-        return error(format!("user denied {name}"));
+    if let Some(why) = refused {
+        return error(why);
     }
     if let Err(message) = recheck(ctx.root, ctx.protected, rel, &path, &old, ctx.cancel) {
         return error(message);

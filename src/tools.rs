@@ -3,17 +3,19 @@
 //! only a blocked approval is a Rust error.
 
 use std::fs;
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 mod approval;
 pub(crate) mod process;
 mod shell;
+pub(crate) mod typeahead;
 use approval::*;
 use process::shell;
 use shell::*;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use typeahead::AnswerInput;
 
 use rand::{rngs::OsRng, TryRngCore};
 use serde_json::{json, Value};
@@ -37,7 +39,7 @@ pub struct ToolCtx<'a> {
     pub root: &'a Path,
     pub mode: WorkMode,
     pub stdin_tty: bool,
-    pub reader: &'a mut dyn BufRead,
+    pub reader: &'a mut dyn AnswerInput,
     pub prompt: &'a mut dyn Write,
     pub shell_timeout: Duration,
     pub cancel: &'a CancelFlag,
@@ -370,8 +372,8 @@ pub fn execute(ctx: &mut ToolCtx, call: &ToolCall) -> Result<String, AppError> {
         }
         // A shell command can do anything, so no mode skips its approval.
         if name == "shell" {
-            if !approve(ctx, name, &args)? {
-                return Ok(format!("error: user denied {name}"));
+            if let Some(why) = approve(ctx, name, &args)? {
+                return Ok(format!("error: {why}"));
             }
         } else if mode == WorkMode::Manual {
             return approve_change(ctx, name, &args);

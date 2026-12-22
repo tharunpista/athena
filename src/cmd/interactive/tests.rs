@@ -590,13 +590,14 @@ fn pump_lines_sends_one_line_per_request_and_closes_at_eof() {
     let (want_tx, want_rx) = std::sync::mpsc::channel();
     let (lines_tx, lines_rx) = std::sync::mpsc::channel();
     let pump = std::thread::spawn(move || {
-        super::reader::pump_lines(Cursor::new(b"one\ntwo".to_vec()), want_rx, lines_tx)
+        let input = std::io::BufReader::new(Cursor::new(b"one\ntwo".to_vec()));
+        super::reader::pump_lines(input, want_rx, lines_tx)
     });
     for expected in ["one\n", "two"] {
-        want_tx.send(()).unwrap();
+        want_tx.send(super::reader::Request::Line).unwrap();
         assert_eq!(lines_rx.recv().unwrap(), expected);
     }
-    want_tx.send(()).unwrap();
+    want_tx.send(super::reader::Request::Line).unwrap();
     assert!(lines_rx.recv().is_err(), "EOF closes the channel");
     pump.join().unwrap();
 }
@@ -2043,4 +2044,34 @@ fn a_persisted_revocation_keeps_the_key_away_from_the_broker_path() {
         shown.contains("revoked") && !shown.contains("REVOKE-0001"),
         "{shown}"
     );
+}
+
+#[test]
+fn discarding_drops_lines_the_reader_thread_already_buffered() {
+    use crate::tools::typeahead::AnswerInput;
+    use std::io::BufRead;
+
+    let (want_tx, want_rx) = std::sync::mpsc::channel();
+    let (lines_tx, lines_rx) = std::sync::mpsc::channel();
+    // One read delivers a chat line and a typed-ahead `y`; the answer arrives later.
+    let input = std::io::Read::chain(&b"chat\ny\n"[..], &b"n\n"[..]);
+    std::thread::spawn(move || {
+        super::reader::pump_lines(std::io::BufReader::new(input), want_rx, lines_tx)
+    });
+    let cancel = CancelFlag::new();
+    let mut reader = super::reader::ChannelReader::new(want_tx, lines_rx, &cancel);
+    reader.flush = || Ok(false);
+    let line = |reader: &mut super::reader::ChannelReader| {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        line
+    };
+    assert_eq!(line(&mut reader), "chat\n");
+    assert!(reader.discard_pending().unwrap(), "the `y` was dropped");
+    assert!(!reader.discard_pending().unwrap(), "nothing left");
+    assert_eq!(line(&mut reader), "n\n");
+    reader.flush = || Ok(true);
+    assert!(reader.discard_pending().unwrap(), "the terminal had input");
+    reader.flush = || Err(std::io::Error::other("no console"));
+    assert!(reader.discard_pending().is_err());
 }

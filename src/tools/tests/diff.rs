@@ -335,7 +335,7 @@ fn a_file_changed_during_the_prompt_is_not_written() {
         assert_eq!(read(&root, "f.txt"), "old, theirs");
     }
     let out = approve_while(&root, "write_file", write(), || {
-        fs::remove_file(&file).unwrap()
+        let _ = fs::remove_file(&file); // the hook runs at every flush
     });
     assert!(
         out.starts_with("error:") && out.contains("changed"),
@@ -356,7 +356,7 @@ fn a_file_changed_during_the_prompt_is_not_written() {
 /// The target label shown for `path`, taken from the header and checked against the summary.
 fn shown_as(root: &Path, path: &str, label: &str) {
     let (_, prompt) = write(root, path, "x", "n\n");
-    let header = format!("\x1b[0mwrite_file {label}");
+    let header = format!("\x1b[0m\nwrite_file {label}");
     assert!(prompt.starts_with(&header), "{header}: {prompt}");
     let summary = format!("\nallow write_file {label} (+1 -");
     assert!(prompt.contains(&summary), "{summary}: {prompt}");
@@ -455,9 +455,22 @@ fn a_cancel_during_the_prompt_never_writes_or_spawns() {
         ("shell", json!({"command": "echo x> n"})),
     ] {
         let cancel = CancelFlag::new();
-        let mut prompt = Meddle(|| cancel.cancel());
+        // The second flush follows the question: the Ctrl+C lands while the user answers.
+        let mut flushes = 0;
+        let mut prompt = Meddle(|| {
+            flushes += 1;
+            if flushes == 2 {
+                cancel.cancel();
+            }
+        });
         let out = decide(&root, name, args, &mut prompt, &cancel);
-        assert!(out.starts_with("error:"), "{name}: {out}");
+        assert_eq!(flushes, 2, "{name}: the question was not reached");
+        let expected = if name == "shell" {
+            "error: user denied shell"
+        } else {
+            "error: cancelled"
+        };
+        assert_eq!(out, expected, "{name}");
         assert!(!root.join("n").exists(), "{name} ran after a cancel");
     }
     let _ = fs::remove_dir_all(&root);

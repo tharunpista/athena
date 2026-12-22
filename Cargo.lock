@@ -268,12 +268,14 @@ dependencies = [
  "keyring",
  "rand",
  "rpassword",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "toml",
  "ureq",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

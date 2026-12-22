@@ -254,7 +254,7 @@ fn run_agent(
     let tool_schemas = tools::schemas();
     let cancel = seams.cancel;
     let stdin = std::io::stdin();
-    let (mut reader, mut stderr) = (stdin.lock(), std::io::stderr());
+    let (mut reader, mut stderr) = (std::io::BufReader::new(stdin), std::io::stderr());
     let protected = protected_dirs(&target.paths);
     let mut ctx = ToolCtx {
         root: &root,
