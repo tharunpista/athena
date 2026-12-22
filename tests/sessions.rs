@@ -376,3 +376,60 @@ fn list_in_an_empty_workspace_says_so_and_creates_no_se_dir() {
     assert!(!sb.ws().join(".athena").exists());
     sb.assert_only(&[]);
 }
+
+/// A tool step, then a reply that is not valid stream data.
+fn read_then_provider_error() -> Vec<String> {
+    vec![
+        tool_call_response("read_file", &json!({"path": "missing.txt"})),
+        "data: not-json\n\n".to_owned(),
+    ]
+}
+
+#[test]
+fn a_provider_error_after_a_tool_step_saves_the_step_and_can_be_resumed() {
+    let mut responses = read_then_provider_error();
+    responses.push(text_response("carried on"));
+    let (port, server) = mock_server(responses);
+    let sb = Sandbox::new("partial", port);
+    let out = sb.run(&["--model", "ollama/m", "exec", "go"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("malformed data"));
+    let id = session_id(&out);
+    assert_eq!(session_lines(&sb, &id).len(), 3);
+    let flag = format!("--resume={id}");
+    let next = sb.run(&["--model", "ollama/m", &flag, "exec", "again"]);
+    assert_eq!(next.status.code(), Some(0), "{}", text(&next.stderr));
+    let bodies = server.join().unwrap();
+    let sent = bodies[2]["messages"].as_array().unwrap();
+    let roles: Vec<_> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "user"]);
+}
+
+#[test]
+fn a_blocked_approval_after_a_tool_step_keeps_the_step_and_exit_code_5() {
+    let (port, server) = mock_server(vec![
+        tool_call_response("read_file", &json!({"path": "missing.txt"})),
+        write_call(),
+    ]);
+    let sb = Sandbox::new("partial5", port);
+    let out = sb.run(&["--model", "ollama/m", "--mode", "manual", "exec", "go"]);
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
+    let id = session_id(&out);
+    let saved = session_lines(&sb, &id);
+    assert_eq!(saved.len(), 5);
+    assert!(saved[4]["content"].as_str().unwrap().starts_with("error:"));
+}
+
+#[test]
+fn a_failed_progress_save_still_reports_the_original_error() {
+    let (port, server) = mock_server(read_then_provider_error());
+    let sb = Sandbox::new("nosave", port);
+    fs::write(sb.root.join("home").join("sessions"), "not a directory").unwrap();
+    let out = sb.run(&["--model", "ollama/m", "exec", "go"]);
+    server.join().unwrap();
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("malformed data"), "{stderr}");
+    assert!(stderr.contains("progress not saved"), "{stderr}");
+}

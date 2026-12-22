@@ -2044,3 +2044,71 @@ fn a_persisted_revocation_keeps_the_key_away_from_the_broker_path() {
         "{shown}"
     );
 }
+
+/// `one` runs a tool step and then the provider fails; `two` is answered normally.
+fn fail_after_a_step(dir: &std::path::Path, sessions_dir: &std::path::Path) -> (Out, Vec<Value>) {
+    let rig = Rig::new(dir);
+    let broker = CredentialBroker::new();
+    let settings = Settings {
+        broker: &broker,
+        root: dir,
+        mode: WorkMode::Auto,
+        max_turns: 4,
+        dir: sessions_dir,
+        id: "s1",
+        prior: Vec::new(),
+        cancel: &CancelFlag::new(),
+        connect: Some(rig.connect()),
+        model: Some(test_model()),
+    };
+    let mut turns = tool_then_text("read_file", "{}");
+    turns[1] = Err(AppError::Runtime("boom".into()));
+    turns.push(say("after"));
+    let script = RefCell::new(VecDeque::from(turns));
+    let sent = RefCell::new(Vec::new());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let result = run_loop(
+        &mut Cursor::new(b"one\ntwo\n".to_vec()),
+        &mut out,
+        &mut err,
+        settings,
+        |_, messages, _| {
+            *sent.borrow_mut() = messages.as_array().unwrap().clone();
+            script.borrow_mut().pop_front().expect("scripted turn")
+        },
+        |_, _| Ok("ok".into()),
+    );
+    let out = Out {
+        result,
+        stdout: String::from_utf8(out).unwrap(),
+        stderr: String::from_utf8(err).unwrap(),
+        chat_calls: 0,
+        modes: Vec::new(),
+        saved: sessions::load_session(sessions_dir, "s1").unwrap_or_default(),
+    };
+    (out, sent.into_inner())
+}
+
+#[test]
+fn a_failed_turn_keeps_its_completed_steps_and_the_next_line_sends_them() {
+    let fx = Fixture::new("keep-steps");
+    let (o, sent) = fail_after_a_step(&fx.dir, &fx.dir);
+    assert!(o.result.is_ok(), "the session stays open");
+    assert!(o.stderr.contains("athena: boom"), "{}", o.stderr);
+    let roles: Vec<_> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "user"]);
+    assert_eq!(o.saved.len(), 5);
+    assert_eq!(o.saved[2]["content"], "ok");
+}
+
+#[test]
+fn a_failed_progress_save_reports_both_errors() {
+    let fx = Fixture::new("save-fails");
+    let blocked = fx.dir.join("not-a-dir");
+    std::fs::write(&blocked, "x").unwrap();
+    let (o, _) = fail_after_a_step(&fx.dir, &blocked);
+    assert!(o.stderr.contains("athena: boom"), "{}", o.stderr);
+    assert!(o.stderr.contains("progress not saved"), "{}", o.stderr);
+    // The next turn's own save fails as it always has, ending the loop with that error.
+    assert!(o.result.is_err());
+}

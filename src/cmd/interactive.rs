@@ -212,8 +212,9 @@ impl<'a> Loop<'a> {
     }
 }
 
-/// One user line sent to the model. A failed turn is reported on `err` and leaves the saved
-/// transcript untouched; cancel and a closed pipe end the loop.
+/// One user line sent to the model. A failed turn is reported on `err`; its completed tool steps
+/// are saved, and without any the transcript stays untouched. Cancel and a closed pipe end the
+/// loop.
 fn chat_turn(
     env: &TurnEnv,
     target: &ChatTarget,
@@ -243,7 +244,15 @@ fn chat_turn(
     );
     match result {
         Ok(outcome) => {
-            sessions::save_session(env.dir, env.id, &outcome.messages)?;
+            let saved = sessions::save_session(env.dir, env.id, &outcome.messages);
+            if let Some(e) = outcome.failure {
+                writeln!(err, "athena: {e}")?;
+                if let Err(e) = saved {
+                    writeln!(err, "athena: progress not saved: {e}")?;
+                }
+            } else {
+                saved?;
+            }
             *transcript = outcome.messages;
             // The session stays open: the completed turns are saved and the user can carry on.
             if outcome.exhausted {
@@ -292,7 +301,7 @@ fn connect_command(
 
 /// Reads lines from `input` until `/exit`, `/quit` or EOF. The same `input` serves approval
 /// prompts, so an answer is never mistaken for the next user line. A failed turn is reported on
-/// `err`, leaves the saved transcript untouched, and the loop goes on. Cancel is seen as soon as
+/// `err`, keeps only its completed tool steps, and the loop goes on. Cancel is seen as soon as
 /// `input` reports it, even while a read is blocked (see `reader::ChannelReader`).
 pub(super) fn run_loop(
     input: &mut impl BufRead,

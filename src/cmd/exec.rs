@@ -177,7 +177,8 @@ pub fn run(
 }
 
 /// Everything `run` does once the target, prompt and session are known: the agent loop, then the
-/// transcript save. Output goes to `stdout`; a subscription turn runs through `seams`.
+/// transcript save, which also keeps the completed steps of a failed run. Output goes to
+/// `stdout`; a subscription turn runs through `seams`.
 pub(super) fn run_prepared(
     target: &Target,
     prompt: &str,
@@ -187,7 +188,15 @@ pub(super) fn run_prepared(
 ) -> Result<(), AppError> {
     let (session_id, outcome) = run_agent(target, prompt, json, session, (stdout, seams))?;
     // Progress is saved first, so a run that hit the turn limit keeps its completed turns.
-    sessions::save_session(&target.paths.sessions_dir, &session_id, &outcome.messages)?;
+    let saved = sessions::save_session(&target.paths.sessions_dir, &session_id, &outcome.messages);
+    if let Some(error) = outcome.failure {
+        // The run's own error decides the exit code; a failed save is reported beside it.
+        if let Err(e) = saved {
+            let _ = writeln!(std::io::stderr(), "athena: progress not saved: {e}");
+        }
+        return Err(error);
+    }
+    saved?;
     if outcome.exhausted {
         return Err(AppError::ExhaustedTurns);
     }

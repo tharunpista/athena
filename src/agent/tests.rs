@@ -289,3 +289,167 @@ fn a_key_returned_by_a_tool_blocks_the_next_request() {
     assert!(result.is_err());
     assert_eq!(calls.get(), 1, "only the first, clean request goes out");
 }
+
+fn calls_turn(ids: &[&str]) -> ChatTurn {
+    ChatTurn {
+        tool_calls: ids
+            .iter()
+            .map(|id| ToolCall {
+                id: (*id).into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            })
+            .collect(),
+        ..ChatTurn::default()
+    }
+}
+
+/// Runs `go` on top of one earlier exchange with scripted chat and tool results.
+fn scripted(
+    turns: Vec<Result<ChatTurn, AppError>>,
+    results: Vec<Result<&str, AppError>>,
+) -> Result<Outcome, AppError> {
+    let mut turns: VecDeque<_> = turns.into();
+    let mut results: VecDeque<_> = results.into();
+    run(
+        vec![
+            json!({"role": "user", "content": "earlier"}),
+            json!({"role": "assistant", "content": "reply"}),
+        ],
+        "go",
+        (9, false),
+        &CancelFlag::new(),
+        &mut Vec::new(),
+        |_, _| turns.pop_front().expect("scripted turn"),
+        |_| {
+            results
+                .pop_front()
+                .expect("scripted result")
+                .map(Into::into)
+        },
+    )
+}
+
+/// `(role, content or "")` for every message after the two prior ones.
+fn added(outcome: &Outcome) -> Vec<(&str, &str)> {
+    outcome.messages[2..]
+        .iter()
+        .map(|m| {
+            (
+                m["role"].as_str().unwrap(),
+                m["content"].as_str().unwrap_or(""),
+            )
+        })
+        .collect()
+}
+
+fn boom() -> AppError {
+    AppError::Runtime("boom".into())
+}
+
+const KEY_RESULT: &str = "API_KEY=sk-test-0001-abcdef";
+
+#[test]
+fn a_provider_error_after_a_tool_step_keeps_the_step_and_reports_the_error() {
+    let outcome = scripted(vec![Ok(calls_turn(&["c1"])), Err(boom())], vec![Ok("one")]).unwrap();
+    assert!(matches!(&outcome.failure, Some(AppError::Runtime(m)) if m == "boom"));
+    assert!(!outcome.exhausted);
+    assert_eq!(
+        added(&outcome),
+        [("user", "go"), ("assistant", ""), ("tool", "one")]
+    );
+}
+
+#[test]
+fn a_failed_call_and_the_calls_after_it_are_recorded_as_errors() {
+    let blocked = Err(AppError::ApprovalBlocked("write_file".into()));
+    let outcome = scripted(
+        vec![Ok(calls_turn(&["c1", "c2", "c3"]))],
+        vec![Ok("one"), blocked],
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome.failure,
+        Some(AppError::ApprovalBlocked(_))
+    ));
+    let results: Vec<_> = outcome.messages[4..]
+        .iter()
+        .map(|m| (m["tool_call_id"].as_str().unwrap(), m["content"].as_str()))
+        .collect();
+    assert_eq!(
+        results,
+        [
+            ("c1", Some("one")),
+            ("c2", Some(FAILED_CALL)),
+            ("c3", Some(SKIPPED_CALL))
+        ]
+    );
+    assert!(FAILED_CALL.starts_with("error:") && SKIPPED_CALL.starts_with("error:"));
+}
+
+#[test]
+fn an_error_before_any_completed_step_is_returned_bare() {
+    let provider = scripted(vec![Err(boom())], vec![]);
+    assert!(matches!(provider, Err(AppError::Runtime(_))));
+    let tool = scripted(vec![Ok(calls_turn(&["c1", "c2"]))], vec![Err(boom())]);
+    assert!(matches!(tool, Err(AppError::Runtime(_))));
+}
+
+#[test]
+fn a_blocked_request_keeps_only_the_steps_before_the_secret() {
+    let outcome = scripted(
+        vec![Ok(calls_turn(&["c1"])), Ok(calls_turn(&["c2"]))],
+        vec![Ok("one"), Ok(KEY_RESULT)],
+    )
+    .unwrap();
+    assert!(outcome.failure.unwrap().to_string().contains("blocked"));
+    assert_eq!(outcome.messages.len(), 5);
+    assert_eq!(outcome.messages[4]["content"], "one");
+    scanner::check_outbound(&Value::Array(outcome.messages)).unwrap();
+}
+
+#[test]
+fn a_secret_in_a_step_that_then_fails_is_not_kept_either() {
+    let outcome = scripted(
+        vec![Ok(calls_turn(&["c1"])), Ok(calls_turn(&["c2", "c3"]))],
+        vec![Ok("one"), Ok(KEY_RESULT), Err(boom())],
+    )
+    .unwrap();
+    assert_eq!(outcome.messages.len(), 5);
+    scanner::check_outbound(&Value::Array(outcome.messages)).unwrap();
+    let only = scripted(
+        vec![Ok(calls_turn(&["c1", "c2"]))],
+        vec![Ok(KEY_RESULT), Err(boom())],
+    );
+    assert!(only.is_err());
+}
+
+#[test]
+fn cancel_and_broken_pipe_after_a_step_still_return_bare_errors() {
+    for error in [AppError::Cancelled, AppError::BrokenPipe] {
+        let result = scripted(vec![Ok(calls_turn(&["c1"])), Err(error)], vec![Ok("one")]);
+        assert!(matches!(
+            result,
+            Err(AppError::Cancelled | AppError::BrokenPipe)
+        ));
+    }
+    // Ctrl+C can surface as some other error from the interrupted request.
+    let cancel = CancelFlag::new();
+    let mut turns = VecDeque::from([Ok(calls_turn(&["c1"])), Err(boom())]);
+    let result = run(
+        Vec::new(),
+        "go",
+        (9, false),
+        &cancel,
+        &mut Vec::new(),
+        |_, _| {
+            let turn = turns.pop_front().unwrap();
+            if turn.is_err() {
+                cancel.cancel();
+            }
+            turn
+        },
+        |_| Ok("one".into()),
+    );
+    assert!(matches!(result, Err(AppError::Runtime(_))));
+}

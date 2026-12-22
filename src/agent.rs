@@ -59,23 +59,64 @@ fn into_messages(messages: Value) -> Vec<Value> {
     }
 }
 
-/// How a run that did not fail ended. `messages` is the transcript of every completed turn; when
-/// the turn limit ran out (`exhausted`), it still holds all the progress made so far, and ends
-/// with the last tool results rather than an assistant answer.
+/// How a run with something to save ended. `messages` is the transcript of every completed turn;
+/// when the turn limit ran out (`exhausted`) or an error stopped the run after a tool step
+/// (`failure`), it holds the progress made so far and ends with tool results, not an answer.
 #[derive(Debug)]
 pub struct Outcome {
     pub messages: Vec<Value>,
     pub exhausted: bool,
+    pub failure: Option<AppError>,
+}
+
+const FAILED_CALL: &str = "error: this tool call failed and the turn was aborted";
+const SKIPPED_CALL: &str = "error: not run, the turn was aborted";
+
+/// Gives every call of the last assistant message a result, so the transcript can be continued.
+fn answer_open_calls(messages: &mut Vec<Value>) {
+    let Some(at) = messages.iter().rposition(|m| m["role"] == "assistant") else {
+        return;
+    };
+    let answered = messages.len() - at - 1;
+    let open: Vec<Value> = (messages[at]["tool_calls"].as_array().into_iter().flatten())
+        .skip(answered)
+        .map(|call| call["id"].clone())
+        .collect();
+    for (i, id) in open.into_iter().enumerate() {
+        let content = if i == 0 { FAILED_CALL } else { SKIPPED_CALL };
+        messages.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
+    }
+}
+
+/// What a failed run may save: the steps from `start` on, cut before the first one holding
+/// something the scanner blocks. `None` when no tool step would remain.
+fn completed_steps(mut messages: Vec<Value>, start: usize) -> Option<Vec<Value>> {
+    let has_step = |list: &[Value]| list.iter().skip(start).any(|m| m["role"] == "tool");
+    if !has_step(&messages) {
+        return None;
+    }
+    answer_open_calls(&mut messages);
+    let blocked = (messages.iter().enumerate().skip(start))
+        .find(|(_, m)| scanner::check_outbound(m).is_err())
+        .map(|(i, _)| i);
+    if let Some(bad) = blocked {
+        let step = messages[..=bad]
+            .iter()
+            .rposition(|m| m["role"] == "assistant")?;
+        messages.truncate(step);
+    }
+    has_step(&messages).then_some(messages)
 }
 
 /// Continues `prior` (empty for a fresh run) with `prompt` and returns the full transcript.
 /// Calls the model at most `max_turns` times. Each tool call is executed by `run_tool`, whose
 /// `Err` (a blocked approval) aborts the run. A set `cancel` flag aborts with `Cancelled`
-/// before anything else is returned or saved.
+/// before anything else is returned or saved. Any other error after a completed tool step comes
+/// back as `Outcome::failure` beside the steps to save; before one, as a plain `Err`.
 pub fn run(
     prior: Vec<Value>,
     prompt: &str,
-    (max_turns, json_mode): (u32, bool),
+    limits: (u32, bool),
     cancel: &CancelFlag,
     out: &mut dyn Write,
     mut chat: impl FnMut(
@@ -84,12 +125,46 @@ pub fn run(
     ) -> Result<ChatTurn, AppError>,
     mut run_tool: impl FnMut(&ToolCall) -> Result<String, AppError>,
 ) -> Result<Outcome, AppError> {
+    let start = prior.len() + 1;
     let mut messages = Value::Array(prior);
     push(&mut messages, json!({"role": "user", "content": prompt}));
+    let ended = drive(&mut messages, limits, cancel, out, &mut chat, &mut run_tool);
+    let messages = into_messages(messages);
+    match ended {
+        Ok(exhausted) => Ok(Outcome {
+            messages,
+            exhausted,
+            failure: None,
+        }),
+        Err(e @ (AppError::Cancelled | AppError::BrokenPipe)) => Err(e),
+        Err(e) if cancel.is_cancelled() => Err(e),
+        Err(e) => match completed_steps(messages, start) {
+            Some(messages) => Ok(Outcome {
+                messages,
+                exhausted: false,
+                failure: Some(e),
+            }),
+            None => Err(e),
+        },
+    }
+}
+
+/// The turn loop behind `run`, appending to `messages`; `Ok(true)` when the turns ran out.
+fn drive(
+    messages: &mut Value,
+    (max_turns, json_mode): (u32, bool),
+    cancel: &CancelFlag,
+    out: &mut dyn Write,
+    chat: &mut impl FnMut(
+        &Value,
+        &mut dyn FnMut(&str) -> Result<(), AppError>,
+    ) -> Result<ChatTurn, AppError>,
+    run_tool: &mut impl FnMut(&ToolCall) -> Result<String, AppError>,
+) -> Result<bool, AppError> {
     for turn_number in 1..=max_turns {
         check(cancel)?;
-        scanner::check_outbound(&messages)?;
-        let turn = chat(&messages, &mut |text| {
+        scanner::check_outbound(messages)?;
+        let turn = chat(messages, &mut |text| {
             check(cancel)?;
             emit(out, json_mode, &json!({"type": "text", "text": text}))
         })?;
@@ -99,37 +174,29 @@ pub fn run(
                 writeln!(out)?;
             }
             emit(out, json_mode, &json!({"type": "done"}))?;
-            push(&mut messages, assistant_message(&turn));
-            return Ok(Outcome {
-                messages: into_messages(messages),
-                exhausted: false,
-            });
+            push(messages, assistant_message(&turn));
+            return Ok(false);
         }
         if turn_number == max_turns {
             // Executing tools nobody will answer would only add side effects, so this turn's
             // request is dropped and the transcript keeps the completed turns only.
-            return Ok(Outcome {
-                messages: into_messages(messages),
-                exhausted: true,
-            });
+            return Ok(true);
         }
-        push(&mut messages, assistant_message(&turn));
+        push(messages, assistant_message(&turn));
         for call in &turn.tool_calls {
             check(cancel)?;
             let event = json!({"type": "tool_call", "name": call.name, "id": call.id});
             emit(out, json_mode, &event)?;
             let result = run_tool(call)?;
             let ok = !result.starts_with("error:");
+            // Recorded before it is reported: the tool has run even if the report fails.
+            let message = json!({"role": "tool", "tool_call_id": call.id, "content": result});
+            push(messages, message);
             let event = json!({"type": "tool_result", "id": call.id, "ok": ok});
             emit(out, json_mode, &event)?;
-            let message = json!({"role": "tool", "tool_call_id": call.id, "content": result});
-            push(&mut messages, message);
         }
     }
-    Ok(Outcome {
-        messages: into_messages(messages),
-        exhausted: true,
-    })
+    Ok(true)
 }
 
 #[cfg(test)]
