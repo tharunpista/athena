@@ -468,3 +468,49 @@ fn a_rejected_request_after_a_tool_step_saves_nothing_and_says_so() {
     assert!(!stderr.contains("steps were saved"), "{stderr}");
     sb.assert_only(&[]);
 }
+
+#[test]
+fn a_long_session_sends_stubs_for_old_tool_output_but_saves_all_of_it() {
+    let read = |file: &str| tool_call_response("read_file", &json!({"path": file}));
+    let (port, server) = mock_server(vec![
+        read("a.txt"),
+        read("b.txt"),
+        read("missing.txt"),
+        text_response("done"),
+        text_response("more"),
+    ]);
+    let sb = Sandbox::new("long", port);
+    let (a, b) = ("alpha ".repeat(25_000), "bravo ".repeat(25_000));
+    fs::write(sb.ws().join("a.txt"), &a).unwrap();
+    fs::write(sb.ws().join("b.txt"), &b).unwrap();
+    let out = sb.run(&["--model", "ollama/m", "exec", "go"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let notice = "old tool output is now shortened";
+    assert_eq!(
+        text(&out.stderr).matches(notice).count(),
+        1,
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!text(&out.stdout).contains(notice));
+    let id = session_id(&out);
+    let flag = format!("--resume={id}");
+    let next = sb.run(&["--model", "ollama/m", &flag, "exec", "again"]);
+    assert_eq!(next.status.code(), Some(0), "{}", text(&next.stderr));
+    let bodies = server.join().unwrap();
+    for body in &bodies[2..] {
+        let sent = body["messages"].as_array().unwrap();
+        assert_eq!(sent[0]["role"], "system");
+        let results: Vec<_> = sent.iter().filter(|m| m["role"] == "tool").collect();
+        assert!(results[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("removed to save space"));
+        assert_eq!(results[0]["tool_call_id"], "call_1");
+        assert_eq!(results[1]["content"], b.as_str());
+    }
+    let saved = session_lines(&sb, &id);
+    let results: Vec<_> = saved.iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(results[0]["content"], a.as_str());
+    assert_eq!(results[1]["content"], b.as_str());
+}

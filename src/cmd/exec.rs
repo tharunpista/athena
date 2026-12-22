@@ -1,5 +1,6 @@
 //! `athena exec`: one request through the agent loop, headless.
 
+use std::cell::Cell;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -14,6 +15,7 @@ use crate::cancel::{self, CancelFlag};
 use crate::catalog::scan;
 use crate::cli::{Cli, ModelRef, TerminalCaps};
 use crate::config::{process_env, AppPaths, Config, Env};
+use crate::context;
 use crate::credentials;
 use crate::error::AppError;
 use crate::prompt::{self, SystemPrompt};
@@ -219,7 +221,7 @@ fn model_request(
     broker: &CredentialBroker,
     http: &provider::Agents,
     target: &Target,
-    (seams, tool_schemas, system): (&Seams, &Value, &SystemPrompt),
+    (seams, tool_schemas, system, trim_noticed): (&Seams, &Value, &SystemPrompt, &Cell<bool>),
     messages: &Value,
     on_delta: &mut dyn FnMut(&str) -> Result<(), AppError>,
 ) -> Result<provider::ChatTurn, AppError> {
@@ -233,9 +235,15 @@ fn model_request(
         Ok(resolved)
     })?;
     lease.ensure_live(now_unix())?;
-    if lease.kind() == LeaseKind::CliDelegation {
+    let delegated = lease.kind() == LeaseKind::CliDelegation;
+    let outbound = system.prepend(messages, !delegated);
+    let (outbound, trimmed) = context::fit(outbound, context::BUDGET);
+    if trimmed && !trim_noticed.replace(true) {
+        let _ = writeln!(std::io::stderr(), "{}", context::NOTICE);
+    }
+    let messages = &outbound;
+    if delegated {
         lease.delegate()?;
-        let messages = &system.prepend(messages, false);
         let turn = auth_subscription::chat_turn(&target.paths, seams, ids, messages, on_delta)?;
         return turn.ok_or_else(|| {
             AppError::Config(format!(
@@ -245,7 +253,6 @@ fn model_request(
         });
     }
     let key = lease.http_key()?;
-    let messages = &system.prepend(messages, true);
     let send = |relay: &mut dyn FnMut(&str) -> Result<(), AppError>| {
         provider::stream_chat_with(
             &http
@@ -300,6 +307,7 @@ fn run_agent(
     // One broker for the whole run; every model request in the agent loop goes through it.
     let broker = CredentialBroker::new();
     let mut tools_ran = false;
+    let trim_noticed = Cell::new(false);
     let outcome = agent::run(
         prior,
         prompt,
@@ -307,7 +315,7 @@ fn run_agent(
         cancel,
         stdout,
         |messages, on_delta| {
-            let seams = (seams, &tool_schemas, &system);
+            let seams = (seams, &tool_schemas, &system, &trim_noticed);
             model_request(&broker, &http, target, seams, messages, on_delta)
         },
         |call| tools::execute(&mut ctx, call).inspect(|_| tools_ran = true),

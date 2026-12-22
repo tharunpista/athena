@@ -18,6 +18,7 @@ use crate::cancel::{self, CancelFlag};
 use crate::catalog::scan;
 use crate::cli::{Cli, ModelRef, WorkMode};
 use crate::config::{self, process_env, AppPaths, Config, Env, ProviderEntry, SecretString};
+use crate::context;
 use crate::credentials;
 use crate::error::AppError;
 use crate::prompt;
@@ -85,6 +86,8 @@ struct TurnEnv<'a> {
     protected: Vec<PathBuf>,
     /// Why AGENTS.md was last left out, so the notice is not repeated every turn.
     noticed: RefCell<Option<String>>,
+    /// Whether this session has already said that old tool output is being cut.
+    trim_noticed: Cell<bool>,
 }
 
 type Io<'a> = (&'a mut dyn BufRead, &'a mut dyn Write, &'a mut dyn Write);
@@ -136,6 +139,7 @@ impl<'a> Loop<'a> {
                 cancel: settings.cancel,
                 protected,
                 noticed: RefCell::default(),
+                trim_noticed: Cell::new(false),
             },
             transcript: settings.prior,
             connect: settings.connect,
@@ -246,15 +250,24 @@ fn chat_turn(
         protected: &env.protected,
     };
     let mut tools_ran = false;
+    let mut trimmed = false;
     let result = agent::run(
         transcript.clone(),
         text,
         (env.max_turns, false),
         env.cancel,
         out,
-        |messages, on_delta| chat(target, &system.prepend(messages, with_tools), on_delta),
+        |messages, on_delta| {
+            let outbound = system.prepend(messages, with_tools);
+            let (outbound, cut) = context::fit(outbound, context::BUDGET);
+            trimmed |= cut;
+            chat(target, &outbound, on_delta)
+        },
         |call| tool(&mut ctx, call).inspect(|_| tools_ran = true),
     );
+    if trimmed && !env.trim_noticed.replace(true) {
+        let _ = writeln!(err, "{}", context::NOTICE);
+    }
     match result {
         Ok(outcome) => {
             let saved = sessions::save_session(env.dir, env.id, &outcome.messages);

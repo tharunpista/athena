@@ -2217,9 +2217,10 @@ fn a_rejected_request_says_nothing_was_saved_and_file_changes_remain() {
     let error = provider::ProviderError::new(provider::ErrorKind::ProviderInternal, "HTTP 413")
         .with_status(413, false);
     let (o, sent) = fail_after_a_step(&fx.dir, &fx.dir, error.into());
+    // The system message and the new line.
     assert_eq!(
         sent.len(),
-        1,
+        2,
         "the next line starts from the untouched transcript"
     );
     assert!(!o.stderr.contains("steps were saved"), "{}", o.stderr);
@@ -2228,4 +2229,109 @@ fn a_rejected_request_says_nothing_was_saved_and_file_changes_remain() {
         "{}",
         o.stderr
     );
+}
+
+#[test]
+fn old_tool_output_is_trimmed_from_what_is_sent_and_said_once() {
+    let fx = Fixture::new("trim");
+    let broker = CredentialBroker::new();
+    let big = "word ".repeat(30_000);
+    let mut prior = vec![serde_json::json!({"role": "user", "content": "start"})];
+    for id in ["a", "b", "c"] {
+        prior.push(
+            serde_json::json!({"role": "assistant", "content": null, "tool_calls": [
+            {"id": id, "type": "function", "function": {"name": "grep", "arguments": "{}"}}]}),
+        );
+        prior.push(serde_json::json!({"role": "tool", "tool_call_id": id, "content": big}));
+    }
+    let settings = Settings {
+        broker: &broker,
+        root: &fx.dir,
+        mode: WorkMode::Manual,
+        max_turns: 4,
+        dir: &fx.dir,
+        id: "s1",
+        prior,
+        cancel: &CancelFlag::new(),
+        connect: Some(fx.rig.connect()),
+        model: Some(test_model()),
+    };
+    let sent = RefCell::new(Vec::new());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    run_loop(
+        &mut Cursor::new(b"one\ntwo\n".to_vec()),
+        &mut out,
+        &mut err,
+        settings,
+        |_, messages, _| {
+            sent.borrow_mut().push(messages.clone());
+            Ok(text_turn("ok"))
+        },
+        |_, _| Ok("ok".into()),
+    )
+    .unwrap();
+    let sent = sent.into_inner();
+    assert_eq!(sent.len(), 2);
+    for request in &sent {
+        assert!(request[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("removed to save space"));
+        assert_eq!(request[3]["tool_call_id"], "a");
+        assert_eq!(request[7]["content"], big.as_str());
+    }
+    let saved = fx.saved();
+    assert_eq!(
+        saved
+            .iter()
+            .filter(|m| m["content"] == big.as_str())
+            .count(),
+        3
+    );
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(
+        err.matches("old tool output is now shortened").count(),
+        1,
+        "{err}"
+    );
+}
+
+#[test]
+fn a_broken_stderr_at_the_trim_notice_does_not_lose_the_turn() {
+    struct Broken;
+    impl std::io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let fx = Fixture::new("trim-broken");
+    let broker = CredentialBroker::new();
+    let big = "word ".repeat(60_000);
+    let prior =
+        vec![serde_json::json!({"role": "tool", "tool_call_id": "a", "content": big.as_str()})];
+    let settings = Settings {
+        broker: &broker,
+        root: &fx.dir,
+        mode: WorkMode::Manual,
+        max_turns: 4,
+        dir: &fx.dir,
+        id: "s1",
+        prior,
+        cancel: &CancelFlag::new(),
+        connect: Some(fx.rig.connect()),
+        model: Some(test_model()),
+    };
+    let result = run_loop(
+        &mut Cursor::new(b"one\n".to_vec()),
+        &mut Vec::new(),
+        &mut Broken,
+        settings,
+        |_, _, _| Ok(text_turn("ok")),
+        |_, _| Ok("ok".into()),
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(fx.saved().len(), 3);
 }

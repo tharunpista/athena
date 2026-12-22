@@ -10,6 +10,7 @@ mod catalog;
 mod cli;
 mod cmd;
 mod config;
+mod context;
 mod credentials;
 mod error;
 mod prompt;

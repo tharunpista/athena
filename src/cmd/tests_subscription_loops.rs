@@ -327,3 +327,49 @@ subscription
         .unwrap()
         .contains("turn --model mock-1"));
 }
+
+#[test]
+fn a_resumed_long_session_is_trimmed_before_it_reaches_the_vendor_cli() {
+    let rig = Rig::new(&Behavior::Reply("ok", 0));
+    seed(&rig);
+    // Short lines: the Windows mock reads stdin with `findstr`, which drops very long ones.
+    let old = format!("OLDEST\n{}", "some words\n".repeat(16_000));
+    let new = format!("NEWEST\n{}", "some words\n".repeat(16_000));
+    let prior = vec![
+        serde_json::json!({"role": "user", "content": "start"}),
+        serde_json::json!({"role": "tool", "tool_call_id": "a", "content": old}),
+        serde_json::json!({"role": "tool", "tool_call_id": "b", "content": new}),
+    ];
+    let target = Target {
+        config: Config {
+            model: None,
+            mode: WorkMode::Manual,
+            max_turns: 4,
+            timeout_secs: 5,
+            providers: Default::default(),
+        },
+        model: ModelRef {
+            provider: "mockprov".into(),
+            model: "mock-large".into(),
+        },
+        base_url: BASE_URL.into(),
+        paths: rig.paths(),
+        cwd: rig.work.0.clone(),
+    };
+    let session = (SESSION.to_owned(), prior, false);
+    run_prepared(
+        &target,
+        PROMPT,
+        false,
+        session,
+        (&mut Vec::new(), &rig.seams()),
+    )
+    .unwrap();
+    let prompt = rig.bin.read("prompt.txt").unwrap();
+    assert!(
+        prompt.contains("tool: [output removed to save space"),
+        "not trimmed"
+    );
+    assert!(!prompt.contains("OLDEST") && prompt.contains("NEWEST"));
+    assert!(session_text(&rig).unwrap().contains("OLDEST"));
+}
