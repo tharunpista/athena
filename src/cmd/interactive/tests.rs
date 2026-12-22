@@ -244,6 +244,48 @@ fn unknown_slash_command_reports_on_stderr_without_model_call() {
 }
 
 #[test]
+fn each_turn_sends_a_system_prompt_for_the_current_mode_and_never_saves_it() {
+    let fx = Fixture::new("system");
+    let broker = CredentialBroker::new();
+    let settings = Settings {
+        broker: &broker,
+        root: &fx.dir,
+        mode: WorkMode::Manual,
+        max_turns: 4,
+        dir: &fx.dir,
+        id: "s1",
+        prior: Vec::new(),
+        cancel: &CancelFlag::new(),
+        connect: Some(fx.rig.connect()),
+        model: Some(test_model()),
+    };
+    let sent = RefCell::new(Vec::new());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    run_loop(
+        &mut Cursor::new(b"one\n/mode plan\ntwo\n".to_vec()),
+        &mut out,
+        &mut err,
+        settings,
+        |_, messages, _| {
+            sent.borrow_mut().push(messages.clone());
+            Ok(text_turn("ok"))
+        },
+        |_, _| Ok("ok".into()),
+    )
+    .unwrap();
+    let sent = sent.into_inner();
+    assert_eq!(sent.len(), 2);
+    for (request, mode) in sent.iter().zip(["Mode: manual", "Mode: plan"]) {
+        assert_eq!(request[0]["role"], "system");
+        let system = request[0]["content"].as_str().unwrap();
+        assert!(system.contains(mode) && system.contains("Tool rules"));
+    }
+    assert_eq!(sent[1].as_array().unwrap().len(), 4);
+    assert_eq!(fx.saved().len(), 4);
+    assert!(fx.saved().iter().all(|m| m["role"] != "system"));
+}
+
+#[test]
 fn two_turns_persist_four_messages() {
     let o = drive("one\ntwo\n", vec![say("a"), say("b")], WorkMode::Auto);
     let roles: Vec<&str> = o

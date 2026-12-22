@@ -16,6 +16,7 @@ use crate::cli::{Cli, ModelRef, TerminalCaps};
 use crate::config::{process_env, AppPaths, Config, Env};
 use crate::credentials;
 use crate::error::AppError;
+use crate::prompt::{self, SystemPrompt};
 use crate::provider;
 use crate::scanner;
 use crate::sessions;
@@ -200,7 +201,7 @@ fn model_request(
     broker: &CredentialBroker,
     http: &provider::Agents,
     target: &Target,
-    (seams, tool_schemas): (&Seams, &Value),
+    (seams, tool_schemas, system): (&Seams, &Value, &SystemPrompt),
     messages: &Value,
     on_delta: &mut dyn FnMut(&str) -> Result<(), AppError>,
 ) -> Result<provider::ChatTurn, AppError> {
@@ -216,6 +217,7 @@ fn model_request(
     lease.ensure_live(now_unix())?;
     if lease.kind() == LeaseKind::CliDelegation {
         lease.delegate()?;
+        let messages = &system.prepend(messages, false);
         let turn = auth_subscription::chat_turn(&target.paths, seams, ids, messages, on_delta)?;
         return turn.ok_or_else(|| {
             AppError::Config(format!(
@@ -225,6 +227,7 @@ fn model_request(
         });
     }
     let key = lease.http_key()?;
+    let messages = &system.prepend(messages, true);
     let send = |relay: &mut dyn FnMut(&str) -> Result<(), AppError>| {
         provider::stream_chat_with(
             &http
@@ -256,6 +259,7 @@ fn run_agent(
     let stdin = std::io::stdin();
     let (mut reader, mut stderr) = (stdin.lock(), std::io::stderr());
     let protected = protected_dirs(&target.paths);
+    let system = prompt::system_prompt(&root, &protected, target.config.mode, &mut stderr);
     let mut ctx = ToolCtx {
         root: &root,
         mode: target.config.mode,
@@ -279,7 +283,7 @@ fn run_agent(
         cancel,
         stdout,
         |messages, on_delta| {
-            let seams = (seams, &tool_schemas);
+            let seams = (seams, &tool_schemas, &system);
             model_request(&broker, &http, target, seams, messages, on_delta)
         },
         |call| tools::execute(&mut ctx, call),

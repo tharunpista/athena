@@ -143,6 +143,8 @@ athena exec -m openai/gpt-4o "explain what src/main.rs does"
 
 Continue the last conversation with `athena --resume`.
 
+An `AGENTS.md` in your project folder (up to 32 KiB) is sent to the model as project instructions.
+
 ### Approval modes
 
 - `manual` (default): asks before every file change and shell command.

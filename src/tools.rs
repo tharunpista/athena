@@ -11,6 +11,7 @@ pub(crate) mod process;
 mod shell;
 use approval::*;
 use process::shell;
+pub(crate) use shell::plain_dir;
 use shell::*;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -179,20 +180,46 @@ fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing string argument `{key}`"))
 }
 
+/// How the shell tool starts a command, e.g. `cmd /C`, read from the command it builds.
+pub(crate) fn shell_invocation() -> String {
+    let command = shell_command("");
+    let words = std::iter::once(command.get_program()).chain(command.get_args().take(1));
+    let words: Vec<_> = words.map(|w| w.to_string_lossy()).collect();
+    words.join(" ")
+}
+
+/// A workspace file read under the file tools' containment, at most `cap` bytes. `Ok(None)` when
+/// there is no such entry.
+pub(crate) fn read_workspace_file(
+    root: &Path,
+    protected: &[PathBuf],
+    rel: &str,
+    cap: usize,
+) -> Result<Option<String>, String> {
+    match fs::symlink_metadata(root.join(rel)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => read_capped(&resolve(root, protected, rel)?, cap).map(Some),
+    }
+}
+
 /// Opens first and checks the handle, so a FIFO or device (length 0, blocks forever) is refused
 /// and a file that grows after the check still cannot exceed the cap.
 fn read_text(path: &Path) -> Result<String, String> {
+    read_capped(path, READ_CAP)
+}
+
+fn read_capped(path: &Path, cap: usize) -> Result<String, String> {
     let io = |e: std::io::Error| format!("cannot read file ({:?})", e.kind());
     let file = fs::File::open(path).map_err(io)?;
     if !file.metadata().map_err(io)?.file_type().is_file() {
         return Err("not a regular file".into());
     }
     let mut bytes = Vec::new();
-    file.take(READ_CAP as u64 + 1)
+    file.take(cap as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(io)?;
-    if bytes.len() > READ_CAP {
-        return Err(format!("file too large (limit {READ_CAP} bytes)"));
+    if bytes.len() > cap {
+        return Err(format!("file too large (limit {cap} bytes)"));
     }
     String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_owned())
 }

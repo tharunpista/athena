@@ -188,13 +188,15 @@ fn write_file_tool_call_round_trip_in_auto_mode() {
     sb.assert_only(&["out.txt"]);
 
     assert_eq!(bodies[0]["model"], "m");
-    assert_eq!(bodies[0]["messages"][0]["content"], "make a file");
+    assert_eq!(bodies[0]["messages"][0]["role"], "system");
+    assert_eq!(bodies[0]["messages"][1]["content"], "make a file");
     assert!(bodies[0]["tools"].as_array().is_some_and(|t| !t.is_empty()));
     let second = bodies[1]["messages"].as_array().unwrap();
-    assert_eq!(second[1]["role"], "assistant");
-    assert_eq!(second[1]["tool_calls"][0]["function"]["name"], "write_file");
-    assert_eq!(second[2]["role"], "tool");
-    assert_eq!(second[2]["tool_call_id"], "call_1");
+    assert_eq!(second[0]["role"], "system");
+    assert_eq!(second[2]["role"], "assistant");
+    assert_eq!(second[2]["tool_calls"][0]["function"]["name"], "write_file");
+    assert_eq!(second[3]["role"], "tool");
+    assert_eq!(second[3]["tool_call_id"], "call_1");
 }
 
 #[test]
@@ -241,4 +243,49 @@ fn exec_without_prompt_and_empty_stdin_is_a_usage_error() {
     let sb = Sandbox::new("noprompt", 1);
     let out = sb.run(&["--model", "ollama/m", "exec"]);
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+}
+
+#[test]
+fn agents_md_is_sent_in_the_system_message_and_never_saved() {
+    let (port, server) = mock_server(vec![text_response("one"), text_response("two")]);
+    let sb = Sandbox::new("agents", port);
+    fs::write(sb.ws().join("AGENTS.md"), "Always answer in French.").unwrap();
+    let first = sb.run(&["--model", "ollama/m", "exec", "hi"]);
+    let second = sb.run(&["--model", "ollama/m", "--resume", "exec", "again"]);
+    let bodies = server.join().unwrap();
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
+    assert_eq!(second.status.code(), Some(0), "{}", text(&second.stderr));
+    for body in &bodies {
+        let sent = body["messages"].as_array().unwrap();
+        assert_eq!(sent[0]["role"], "system");
+        let system = sent[0]["content"].as_str().unwrap();
+        assert!(system.contains("Always answer in French."), "{system}");
+        assert_eq!(sent.iter().filter(|m| m["role"] == "system").count(), 1);
+    }
+    let mut files = Vec::new();
+    collect(&sb.root, &sb.root, &mut files);
+    let saved: String = files
+        .iter()
+        .filter(|f| f.contains("sessions/"))
+        .map(|f| fs::read_to_string(sb.root.join(f)).unwrap())
+        .collect();
+    assert!(saved.contains("again"), "{files:?}");
+    assert!(!saved.contains("French") && !saved.contains(r#""system""#));
+}
+
+#[test]
+fn a_secret_in_agents_md_is_never_sent_and_the_run_continues() {
+    let (port, server) = mock_server(vec![text_response("fine")]);
+    let sb = Sandbox::new("agentskey", port);
+    let key = format!("sk-{}", "abcdEFGH1234".repeat(3));
+    fs::write(sb.ws().join("AGENTS.md"), format!("key: {key}")).unwrap();
+    let out = sb.run(&["--model", "ollama/m", "exec", "hi"]);
+    let bodies = server.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!bodies[0].to_string().contains(&key));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("AGENTS.md left out") && !err.contains(&key),
+        "{err}"
+    );
 }
