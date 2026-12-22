@@ -27,7 +27,7 @@ const NO_TERMINAL: &str =
     "No terminal can answer approval prompts: a call that needs approval ends the run.\n";
 
 /// Every break a reader may honour, so no part of AGENTS.md can start an unprefixed line.
-const LINE_BREAKS: [char; 10] = [
+pub(crate) const LINE_BREAKS: [char; 10] = [
     '\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}',
 ];
 

@@ -5,6 +5,7 @@ use std::io::Write;
 use crate::cli::{Cli, TerminalCaps};
 use crate::config::{process_env, AppPaths, Config, Env};
 use crate::credentials;
+use crate::display::escape_json;
 use crate::error::AppError;
 use crate::provider;
 
@@ -25,7 +26,8 @@ pub fn run(cli: &Cli, caps: TerminalCaps) -> Result<(), AppError> {
     let path = path.display();
     let model = config.model.as_ref().map_or_else(
         || "unset".to_owned(),
-        |m| format!("{}/{}", m.provider, m.model),
+        // A name saved before listings were filtered may still hold hidden characters.
+        |m| escape_json(&format!("{}/{}", m.provider, m.model)),
     );
     let mode = format!("{:?}", config.mode).to_lowercase();
     let names: Vec<&str> = config.providers.keys().map(String::as_str).collect();

@@ -50,8 +50,8 @@ fn assert_saved_without_secret(rig: &Rig) {
 
 /// The vendor CLI gets the system message as text, without rules for tools it is not sent.
 fn assert_prompt_without_tool_rules(rig: &Rig) {
-    let prompt = rig.bin.read("prompt.txt").unwrap();
-    assert!(prompt.starts_with("system: You are Athena"), "{prompt}");
+    let prompt = rig.bin.read("prompt.txt").unwrap().replace("\r\n", "\n");
+    assert!(prompt.contains("\n\nsystem:\n| You are Athena"), "{prompt}");
     assert!(prompt.contains(PROMPT), "{prompt}");
     for absent in [
         "Tool rules",
@@ -376,9 +376,9 @@ fn a_resumed_long_session_is_trimmed_before_it_reaches_the_vendor_cli() {
         (&mut Vec::new(), &rig.seams()),
     )
     .unwrap();
-    let prompt = rig.bin.read("prompt.txt").unwrap();
+    let prompt = rig.bin.read("prompt.txt").unwrap().replace("\r\n", "\n");
     assert!(
-        prompt.contains("tool: [output removed to save space"),
+        prompt.contains("tool:\n| [output removed to save space"),
         "not trimmed"
     );
     assert!(!prompt.contains("OLDEST") && prompt.contains("NEWEST"));
