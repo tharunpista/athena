@@ -183,21 +183,46 @@ fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 /// Opens first and checks the handle, so a FIFO or device (length 0, blocks forever) is refused
 /// and a file that grows after the check still cannot exceed the cap.
 fn read_text(path: &Path) -> Result<String, String> {
-    read_text_capped(path, READ_CAP as u64)
+    read_checked(path, READ_CAP as u64, |_| Ok(()))
 }
 
-fn read_text_capped(path: &Path, cap: u64) -> Result<String, String> {
+/// Uncapped, for edits: stops at the first NUL byte (binary) or a Ctrl+C.
+fn read_whole(path: &Path, cancel: &CancelFlag) -> Result<String, String> {
+    read_checked(path, u64::MAX, |chunk| {
+        if cancel.is_cancelled() {
+            Err("cancelled")
+        } else if chunk.contains(&0) {
+            Err("binary file (contains NUL bytes)")
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn read_checked(
+    path: &Path,
+    cap: u64,
+    check: impl Fn(&[u8]) -> Result<(), &'static str>,
+) -> Result<String, String> {
     let io = |e: std::io::Error| format!("cannot read file ({:?})", e.kind());
-    let file = fs::File::open(path).map_err(io)?;
+    let mut file = fs::File::open(path).map_err(io)?;
     if !file.metadata().map_err(io)?.file_type().is_file() {
         return Err("not a regular file".into());
     }
     let mut bytes = Vec::new();
-    file.take(cap.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(io)?;
-    if bytes.len() as u64 > cap {
-        return Err(format!("file too large (limit {cap} bytes)"));
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io(e)),
+        };
+        check(&chunk[..read])?;
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.len() as u64 > cap {
+            return Err(format!("file too large (limit {cap} bytes)"));
+        }
     }
     String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_owned())
 }
@@ -262,10 +287,16 @@ fn replace_once(text: &str, old: &str, new: &str) -> Result<String, String> {
     }
 }
 
-fn edit_file(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
+fn edit_file(
+    root: &Path,
+    protected: &[PathBuf],
+    args: &Value,
+    cancel: &CancelFlag,
+) -> Result<String, String> {
     let path = resolve(root, protected, arg(args, "path")?)?;
     let (old, new) = (arg(args, "old_string")?, arg(args, "new_string")?);
-    store(&path, &replace_once(&read_text(&path)?, old, new)?).map(|_| EDITED.to_owned())
+    let edited = replace_once(&read_whole(&path, cancel)?, old, new)?;
+    store(&path, &edited).map(|_| EDITED.to_owned())
 }
 
 fn grep(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
@@ -349,7 +380,7 @@ pub fn execute(ctx: &mut ToolCtx, call: &ToolCall) -> Result<String, AppError> {
     let result = match name {
         "read_file" => read_file(ctx.root, ctx.protected, &args),
         "write_file" => write_file(ctx.root, ctx.protected, &args),
-        "edit_file" => edit_file(ctx.root, ctx.protected, &args),
+        "edit_file" => edit_file(ctx.root, ctx.protected, &args, ctx.cancel),
         "grep" => grep(ctx.root, ctx.protected, &args),
         _ => shell(
             ctx.root,

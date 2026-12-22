@@ -169,7 +169,7 @@ pub fn run(
     let prompt = read_prompt(prompt, caps)?;
     let session = open_session(cli.resume.as_deref(), &target.paths.sessions_dir)?;
     let cancel = CancelFlag::new();
-    cancel::install(&cancel);
+    cancel::install_with(&cancel, || std::process::exit(130));
     let search_path = std::env::var_os("PATH").unwrap_or_default();
     let seams = Seams::official((&target.cwd, &search_path), &cancel);
     let mut stdout = std::io::stdout().lock();
