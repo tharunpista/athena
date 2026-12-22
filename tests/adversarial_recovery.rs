@@ -171,7 +171,7 @@ fn an_expired_key_is_refused_before_any_request() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs()
-        + 15; // `auth expire` must start before this, even on a busy machine
+        + 1;
     let expire = sb.run(
         &[
             "auth",
@@ -185,7 +185,7 @@ fn an_expired_key_is_refused_before_any_request() {
         &[],
     );
     assert!(expire.status.success(), "{}", text(&expire));
-    std::thread::sleep(Duration::from_secs(16));
+    std::thread::sleep(Duration::from_secs(2));
 
     let out = exec_openai(&sb);
     assert!(!out.status.success(), "{}", text(&out));
