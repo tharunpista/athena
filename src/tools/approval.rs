@@ -11,6 +11,13 @@ const PROMPT_START: &str = "\x1b[0m\n";
 /// Blank runs this many columns wide (a tab counts 8) are shown as a count, because padding can
 /// soft-wrap text into what looks like another row of the prompt.
 const LONG_BLANK: usize = 32;
+/// Unix cannot count a line that has no Enter yet, yet discards it, so it cannot know whether it
+/// dropped anything and says this every time.
+const DISCARD_WARNING: &str = if cfg!(unix) {
+    "[anything typed before this question is discarded]\n"
+} else {
+    ""
+};
 /// Bytes written between Ctrl+C checks.
 const PRINT_CHUNK: usize = 4096;
 /// Longest command text shown; anything beyond it makes approval impossible (deny only).
@@ -216,12 +223,12 @@ fn require_terminal(ctx: &ToolCtx, name: &str) -> Result<(), AppError> {
         "rerun with --mode auto"
     };
     Err(AppError::ApprovalBlocked(format!(
-        "{name} needs approval but stdin is not a terminal; {hint}"
+        "{name} needs approval, which requires stdin and stderr to both be terminals; {hint}"
     )))
 }
 
-/// Prints `body`, discards input typed before this moment, then asks `question`. Returns `None`
-/// only for `y`/`yes` typed after it, else why the call is refused. Never approves when part of
+/// Prints `body` and `question`, then discards input typed before that moment, asking once more if
+/// there was any. Returns `None` only for `y`/`yes` typed afterwards, else why the call is refused. Never approves when part of
 /// the text was `hidden` or after a Ctrl+C.
 fn ask(
     ctx: &mut ToolCtx,
@@ -240,23 +247,27 @@ fn ask(
         ctx.prompt.flush()?;
         return Ok(denied);
     }
-    ctx.prompt.flush()?;
-    // Only now, so nothing typed while a long change scrolled past can answer.
-    match ctx.reader.discard_pending() {
-        Ok(false) => {}
-        Ok(true) => {
-            print(ctx, "[input typed before this question was discarded]\n")?;
-        }
-        Err(e) => {
-            let why = format!("cannot discard earlier input ({e})");
-            print(ctx, &format!("{why}; {name} denied\n"))?;
-            return Ok(Some(format!("{why}, so {name} was denied")));
-        }
-    }
-    if !print(ctx, &format!("{question}[y/N] "))? {
+    let asked = format!("{question}[y/N] ");
+    if !print(ctx, &format!("{DISCARD_WARNING}{asked}"))? {
         return Ok(denied);
     }
     ctx.prompt.flush()?;
+    // Only now that the question is on screen, so nothing typed before it can answer.
+    match ctx.reader.discard_pending() {
+        Ok(false) => {}
+        Ok(true) => {
+            let notice = "[input typed before this question was discarded]";
+            if !print(ctx, &format!("\n{notice}\n{asked}"))? {
+                return Ok(denied);
+            }
+            ctx.prompt.flush()?;
+        }
+        Err(e) => {
+            let why = format!("cannot discard earlier input ({e})");
+            print(ctx, &format!("\n{why}; {name} denied\n"))?;
+            return Ok(Some(format!("{why}, so {name} was denied")));
+        }
+    }
     let mut line = String::new();
     ctx.reader.read_line(&mut line)?;
     let yes = matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");

@@ -38,6 +38,7 @@ pub struct ToolCtx<'a> {
     /// Canonicalized workspace root.
     pub root: &'a Path,
     pub mode: WorkMode,
+    /// Approval can be asked: answers come from a terminal and questions are shown on one.
     pub stdin_tty: bool,
     pub reader: &'a mut dyn AnswerInput,
     pub prompt: &'a mut dyn Write,

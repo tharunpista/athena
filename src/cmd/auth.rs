@@ -372,6 +372,7 @@ mod tests {
     const PIPED: TerminalCaps = TerminalCaps {
         stdin_tty: false,
         stdout_tty: false,
+        stderr_tty: false,
         color: false,
     };
 

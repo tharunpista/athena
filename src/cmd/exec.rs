@@ -259,7 +259,8 @@ fn run_agent(
     let mut ctx = ToolCtx {
         root: &root,
         mode: target.config.mode,
-        stdin_tty: std::io::stdin().is_terminal(),
+        // The question goes to stderr: redirected, the user could not see what `y` approves.
+        stdin_tty: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
         reader: &mut reader,
         prompt: &mut stderr,
         shell_timeout: tools::SHELL_TIMEOUT,

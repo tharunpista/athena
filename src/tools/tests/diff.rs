@@ -104,7 +104,10 @@ fn carriage_return_and_final_newline_changes_are_visible() {
     // The common suffix must not overlap the common prefix.
     fs::write(root.join("f.txt"), "a\na\n").unwrap();
     let (_, prompt) = write(&root, "f.txt", "a\n", "n\n");
-    assert!(prompt.contains("@@ line 2 @@\n  - a\nallow "), "{prompt}");
+    // Unix puts a warning line between the diff and the question.
+    assert!(prompt.contains("@@ line 2 @@\n  - a\n"), "{prompt}");
+    assert!(!prompt.contains("\n  + "), "{prompt}");
+    assert!(prompt.ends_with("(+0 -1) [y/N] "), "{prompt}");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -455,16 +458,14 @@ fn a_cancel_during_the_prompt_never_writes_or_spawns() {
         ("shell", json!({"command": "echo x> n"})),
     ] {
         let cancel = CancelFlag::new();
-        // The second flush follows the question: the Ctrl+C lands while the user answers.
+        // The only flush follows the question: the Ctrl+C lands while the user answers.
         let mut flushes = 0;
         let mut prompt = Meddle(|| {
             flushes += 1;
-            if flushes == 2 {
-                cancel.cancel();
-            }
+            cancel.cancel();
         });
         let out = decide(&root, name, args, &mut prompt, &cancel);
-        assert_eq!(flushes, 2, "{name}: the question was not reached");
+        assert_eq!(flushes, 1, "{name}: the question was not reached");
         let expected = if name == "shell" {
             "error: user denied shell"
         } else {
