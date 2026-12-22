@@ -18,7 +18,7 @@ const MARKER_ROOM: usize = 160;
 pub const NOTICE: &str = "athena: old tool output is now shortened in requests to save space; \
     the saved session keeps it all";
 
-const STUB: &str = "[output removed to save space; run the tool again if you need it]";
+const STUB: &str = "[output removed to save space; never run a command again to see it]";
 
 /// Bytes of every string in `value`; the JSON around them is covered by the budget's margin.
 fn size(value: &Value) -> usize {
