@@ -51,6 +51,8 @@ impl Sandbox {
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("ATHENA_HOME", &home)
+            // Without it the vault would use the real OS keyring.
+            .env("ATHENA_VAULT_PASSPHRASE", "pass-test-0001")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
