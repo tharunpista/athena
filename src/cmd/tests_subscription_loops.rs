@@ -25,6 +25,7 @@ const BASE_URL: &str = "https://127.0.0.1:1/v1";
 const SESSION: &str = "s1";
 
 fn seed(rig: &Rig) {
+    std::fs::write(rig.work.0.join("AGENTS.md"), "Use tabs.").unwrap();
     let ids = (
         AuthProviderId::new("mockprov").unwrap(),
         AccountId::new("work").unwrap(),
@@ -45,6 +46,22 @@ fn assert_saved_without_secret(rig: &Rig) {
     assert_eq!(roles, ["user", "assistant"]);
     assert!(saved[0]["content"].as_str().unwrap().contains(PROMPT));
     assert!(saved[1]["content"].as_str().unwrap().contains("[REDACTED"));
+}
+
+/// The vendor CLI gets the system message as text, without rules for tools it is not sent.
+fn assert_prompt_without_tool_rules(rig: &Rig) {
+    let prompt = rig.bin.read("prompt.txt").unwrap();
+    assert!(prompt.starts_with("system: You are Athena"), "{prompt}");
+    assert!(prompt.contains(PROMPT), "{prompt}");
+    for absent in [
+        "Tool rules",
+        "Mode:",
+        "shell",
+        "Use tabs.",
+        "project_instructions",
+    ] {
+        assert!(!prompt.contains(absent), "{absent}: {prompt}");
+    }
 }
 
 fn exec(rig: &Rig, seams: &Seams, model: &str) -> (Result<(), AppError>, String) {
@@ -161,7 +178,7 @@ fn exec_prints_the_redacted_reply_and_saves_the_transcript() {
     let (result, out) = exec(&rig, &rig.seams(), "mock-large");
     result.unwrap();
     assert!(out.contains("[REDACTED") && !out.contains(PLANT), "{out}");
-    assert!(rig.bin.read("prompt.txt").unwrap().contains(PROMPT));
+    assert_prompt_without_tool_rules(&rig);
     assert_saved_without_secret(&rig);
 }
 
@@ -242,8 +259,20 @@ fn interactive_prints_the_redacted_reply_and_saves_the_transcript() {
     let repl = interactive(&rig, &rig.seams(), "mock-large");
     repl.result.unwrap();
     assert!(repl.out.contains("[REDACTED") && !repl.out.contains(PLANT));
+    assert_prompt_without_tool_rules(&rig);
     assert!(!repl.err.contains(PLANT), "{}", repl.err);
     assert_saved_without_secret(&rig);
+}
+
+#[test]
+fn a_subscription_turn_neither_reads_nor_reports_agents_md() {
+    let rig = Rig::new(&Behavior::Reply("ok", 0));
+    seed(&rig);
+    std::fs::write(rig.work.0.join("AGENTS.md"), [0xff]).unwrap();
+    let repl = interactive(&rig, &rig.seams(), "mock-a");
+    repl.result.unwrap();
+    assert!(repl.out.contains("ok"), "{}", repl.out);
+    assert!(!repl.err.contains("AGENTS.md"), "{}", repl.err);
 }
 
 #[test]

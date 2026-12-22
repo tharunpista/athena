@@ -12,6 +12,7 @@ mod cmd;
 mod config;
 mod credentials;
 mod error;
+mod prompt;
 mod provider;
 mod scanner;
 mod sessions;

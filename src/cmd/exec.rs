@@ -1,5 +1,6 @@
 //! `athena exec`: one request through the agent loop, headless.
 
+use std::cell::OnceCell;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -16,8 +17,9 @@ use crate::cli::{Cli, ModelRef, TerminalCaps};
 use crate::config::{process_env, AppPaths, Config, Env};
 use crate::credentials;
 use crate::error::AppError;
+use crate::prompt;
 use crate::provider;
-use crate::scanner;
+use crate::scanner::{self, ScanError};
 use crate::sessions;
 use crate::tools::{self, ToolCtx};
 
@@ -194,13 +196,16 @@ pub(super) fn run_prepared(
     Ok(())
 }
 
+/// Puts the system message in front of a request; `false` is the route that sends no tools.
+type WithSystem<'a> = &'a dyn Fn(&Value, bool) -> Result<Value, ScanError>;
+
 /// One chat request for the run. The broker mints the lease after the policy decision and checks it
 /// is still live before anything is sent; a CLI route runs only with a delegation lease.
 fn model_request(
     broker: &CredentialBroker,
     http: &provider::Agents,
     target: &Target,
-    (seams, tool_schemas): (&Seams, &Value),
+    (seams, tool_schemas, system): (&Seams, &Value, WithSystem),
     messages: &Value,
     on_delta: &mut dyn FnMut(&str) -> Result<(), AppError>,
 ) -> Result<provider::ChatTurn, AppError> {
@@ -216,6 +221,7 @@ fn model_request(
     lease.ensure_live(now_unix())?;
     if lease.kind() == LeaseKind::CliDelegation {
         lease.delegate()?;
+        let messages = &system(messages, false)?;
         let turn = auth_subscription::chat_turn(&target.paths, seams, ids, messages, on_delta)?;
         return turn.ok_or_else(|| {
             AppError::Config(format!(
@@ -225,6 +231,7 @@ fn model_request(
         });
     }
     let key = lease.http_key()?;
+    let messages = &system(messages, true)?;
     let send = |relay: &mut dyn FnMut(&str) -> Result<(), AppError>| {
         provider::stream_chat_with(
             &http
@@ -256,10 +263,25 @@ fn run_agent(
     let stdin = std::io::stdin();
     let (mut reader, mut stderr) = (stdin.lock(), std::io::stderr());
     let protected = protected_dirs(&target.paths);
+    let stdin_tty = std::io::stdin().is_terminal();
+    // Built on first use, when the route is known: once for the API route, which reads AGENTS.md.
+    let api_prompt = OnceCell::new();
+    let system = |messages: &Value, tools: bool| {
+        let build = || {
+            let from = (target.config.mode, stdin_tty, tools);
+            let notices = (&mut None, &mut std::io::stderr() as &mut dyn Write);
+            prompt::system_prompt(&root, &protected, from, notices)
+        };
+        if tools {
+            api_prompt.get_or_init(build).prepend(messages)
+        } else {
+            build().prepend(messages)
+        }
+    };
     let mut ctx = ToolCtx {
         root: &root,
         mode: target.config.mode,
-        stdin_tty: std::io::stdin().is_terminal(),
+        stdin_tty,
         reader: &mut reader,
         prompt: &mut stderr,
         shell_timeout: tools::SHELL_TIMEOUT,
@@ -279,7 +301,7 @@ fn run_agent(
         cancel,
         stdout,
         |messages, on_delta| {
-            let seams = (seams, &tool_schemas);
+            let seams = (seams, &tool_schemas, &system as WithSystem);
             model_request(&broker, &http, target, seams, messages, on_delta)
         },
         |call| tools::execute(&mut ctx, call),
