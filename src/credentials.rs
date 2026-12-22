@@ -233,6 +233,12 @@ pub fn key_presence(paths: &AppPaths) -> Result<std::collections::BTreeSet<Strin
     ))
 }
 
+/// Whether any credential store file exists. Opens nothing, so it can never ask for the keyring.
+pub fn store_exists(paths: &AppPaths) -> Result<bool, AppError> {
+    let exists = |name| vault::exists(&paths.athena_home, name).map_err(app_error);
+    Ok(exists(VAULT_FILE)? || exists(FILE_NAME)?)
+}
+
 /// One decrypted read of the vault, shared by every metadata lookup of one policy decision, so a
 /// decision costs one read however many credential types it inspects.
 pub fn snapshot(paths: &AppPaths) -> Result<Store, AppError> {

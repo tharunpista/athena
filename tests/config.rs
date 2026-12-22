@@ -23,6 +23,28 @@ fn count_entries(dir: &Path) -> usize {
         .sum()
 }
 
+/// `athena` with `home` as its home and no Athena or provider-key variables but `vars`.
+fn athena(cwd: &Path, home: &Path, args: &[&str], vars: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_athena"));
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        if text.starts_with("ATHENA_") || text.ends_with("_API_KEY") {
+            cmd.env_remove(&name);
+        }
+    }
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("ATHENA_HOME", home)
+        .envs(vars.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("athena runs")
+}
+
 /// Runs `athena` in a fresh sandbox. With `seed`, writes `<ATHENA_HOME>/config.toml` first; afterwards
 /// the sandbox must hold exactly that file (and its directory) and nothing else.
 fn run(label: &str, args: &[&str], vars: &[(&str, &str)], seed: Option<&[u8]>) -> Output {
@@ -39,22 +61,7 @@ fn run(label: &str, args: &[&str], vars: &[(&str, &str)], seed: Option<&[u8]>) -
         fs::create_dir_all(&home).unwrap();
         fs::write(home.join("config.toml"), bytes).unwrap();
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_athena"))
-        .args(args)
-        .current_dir(&sandbox.0)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("ATHENA_HOME", &home)
-        .env_remove("ATHENA_MODEL")
-        .env_remove("ATHENA_MODE")
-        .env_remove("ATHENA_MAX_TURNS")
-        .env_remove("ATHENA_TIMEOUT_SECS")
-        .envs(vars.iter().copied())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("athena runs");
+    let out = athena(&sandbox.0, &home, args, vars);
     let expected = if seed.is_some() { 2 } else { 0 };
     assert_eq!(
         count_entries(&sandbox.0),
@@ -194,4 +201,121 @@ fn doctor_prints_config_file_with_one_separator_style() {
         stdout.lines().any(|l| l == expected),
         "want `{expected}` in:\n{stdout}"
     );
+}
+
+/// The `next:` lines of a doctor run that must exit 0.
+fn next_steps(out: &Output) -> Vec<String> {
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    text(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_prefix("next: ").map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn doctor_on_a_fresh_install_says_how_to_add_a_key_and_a_model() {
+    let out = run("next-fresh", &["doctor"], &[], None);
+    let steps = next_steps(&out);
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert!(steps[0].contains("no provider key") && steps[0].contains("/connect"));
+    assert!(steps[0].contains("--from-env"), "{steps:?}");
+    assert!(steps[1].contains("no model") && steps[1].contains("/models"));
+    assert!(steps[1].contains("config.toml"), "{steps:?}");
+    // The report itself is unchanged: the steps come after its last line.
+    let stdout = text(&out.stdout);
+    assert!(stdout.find("color: ").unwrap() < stdout.find("next: ").unwrap());
+}
+
+#[test]
+fn doctor_names_the_missing_key_of_the_chosen_model() {
+    let model = ["-m", "mistral/m", "doctor"];
+    let steps = next_steps(&run("next-key", &model, &[], None));
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert!(steps[0].contains("`mistral`") && steps[0].contains("MISTRAL_API_KEY"));
+    // Another provider's key does not help this model.
+    let other = [("OPENAI_API_KEY", "sk-fake-0001")];
+    assert_eq!(
+        next_steps(&run("next-other", &model, &other, None)).len(),
+        1
+    );
+}
+
+#[test]
+fn doctor_has_no_next_step_when_nothing_is_missing_and_never_prints_the_key() {
+    for (label, model, vars) in [
+        (
+            "own",
+            "mistral/m",
+            vec![("MISTRAL_API_KEY", "sk-fake-0001")],
+        ),
+        (
+            "generic",
+            "mistral/m",
+            vec![("ATHENA_API_KEY", "sk-fake-0001")],
+        ),
+        ("local", "ollama/m", vec![]),
+    ] {
+        let out = run(label, &["-m", model, "doctor"], &vars, None);
+        assert!(
+            next_steps(&out).is_empty(),
+            "{label}: {}",
+            text(&out.stdout)
+        );
+        assert!(!text(&out.stdout).contains("sk-fake-0001"), "{label}");
+    }
+}
+
+#[test]
+fn doctor_with_a_key_but_no_model_asks_only_for_the_model() {
+    let key = [("MISTRAL_API_KEY", "sk-fake-0001")];
+    let steps = next_steps(&run("next-model", &["doctor"], &key, None));
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert!(steps[0].contains("no model"), "{steps:?}");
+}
+
+#[test]
+fn doctor_explains_a_provider_without_a_base_url() {
+    for provider in ["nosuch", "cloudflare"] {
+        let model = format!("{provider}/m");
+        let steps = next_steps(&run(provider, &["-m", &model, "doctor"], &[], None));
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        let field = format!("providers.{provider}.base_url");
+        assert!(steps[0].contains(&field), "{steps:?}");
+    }
+}
+
+#[test]
+fn doctor_says_what_to_do_about_a_bad_setting() {
+    let file = run("next-bad-file", &["doctor"], &[], Some(b"mode = 1"));
+    let env = [("ATHENA_MAX_TURNS", "0")];
+    let env = run("next-bad-env", &["doctor"], &env, None);
+    for out in [file, env] {
+        assert_eq!(out.status.code(), Some(2));
+        let stdout = text(&out.stdout);
+        assert!(stdout.contains("\nnext: correct the "), "{stdout}");
+    }
+}
+
+/// Opening or migrating the store would fail on these bytes, take the lock or ask the keyring.
+#[test]
+fn doctor_never_opens_changes_or_prints_the_credential_store() {
+    for (label, file) in [
+        ("vault", "credentials.vault"),
+        ("legacy", "credentials.json"),
+    ] {
+        let root = std::env::temp_dir().join(format!("athena-cfg-{}-{label}", std::process::id()));
+        let sandbox = Sandbox(root);
+        let home = sandbox.0.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let bytes = r#"{"openai": "sk-fake-stored-0001"}"#;
+        fs::write(home.join(file), bytes).unwrap();
+        let out = athena(&sandbox.0, &home, &["-m", "openai/m", "doctor"], &[]);
+        let steps = next_steps(&out);
+        assert_eq!(steps.len(), 1, "{label}: {steps:?}");
+        assert!(steps[0].contains("does not open"), "{label}: {steps:?}");
+        assert!(steps[0].contains("athena models openai"), "{steps:?}");
+        assert!(!text(&out.stdout).contains("sk-fake"), "{label}");
+        assert_eq!(fs::read_to_string(home.join(file)).unwrap(), bytes);
+        assert_eq!(count_entries(&sandbox.0), 2, "{label}: wrote to disk");
+    }
 }

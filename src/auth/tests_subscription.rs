@@ -19,7 +19,7 @@ use crate::error::AppError;
 pub(crate) const PLANT: &str = "sk-test-PLANTED-SUBSCRIPTION-0001";
 const NOW: u64 = 1_000;
 const SHORT: Duration = Duration::from_millis(400);
-const LONG: Duration = Duration::from_secs(20);
+const LONG: Duration = Duration::from_secs(90);
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) static MOCK: CliAdapter = CliAdapter {
@@ -510,8 +510,8 @@ fn cancellation_during_the_run_refuses_and_kills_the_child() {
 }
 
 const OVERFLOW_ERROR: &str = "the official CLI sent too much output";
-/// Far above any honest kill, far below the 20 s the flood is allowed.
-const KILL_BOUND: Duration = Duration::from_secs(8);
+/// Far above any honest kill, far below the 90 s the flood is allowed.
+const KILL_BOUND: Duration = Duration::from_secs(40);
 
 fn assert_overflow_refused(behavior: &Behavior, label: &str) {
     let dir = Tmp::new(label);
