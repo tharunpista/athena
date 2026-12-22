@@ -387,3 +387,52 @@ fn list_files_accepts_blank_arguments_and_is_advertised() {
     assert_eq!(tool["function"]["parameters"]["required"], json!([]));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn secret_looking_path_names_are_withheld_from_list_files_and_grep() {
+    let root = workspace("list-withheld");
+    let long = "packages/web-client/src/components/OAuth2/SignInWithGoogleButton";
+    assert!(!crate::scanner::scan(long).is_empty(), "fixture must trip");
+    fs::create_dir_all(root.join(long).parent().unwrap()).unwrap();
+    fs::write(root.join(long), "one\nneedle").unwrap();
+    fs::write(root.join("plain.txt"), "needle").unwrap();
+    let listed = auto(&root, "list_files", json!({}));
+    assert_eq!(listed, "[name withheld]\nplain.txt");
+    let found = auto(&root, "grep", json!({"pattern": "needle"}));
+    assert_eq!(found, "[name withheld]:2:needle\nplain.txt:1:needle");
+    for out in [listed, found] {
+        assert!(crate::scanner::check_outbound(&json!([out])).is_ok());
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_cancelled_run_stops_the_list_files_and_grep_walks() {
+    let root = workspace("walk-cancel");
+    fs::write(root.join("a.txt"), "needle").unwrap();
+    let cancel = CancelFlag::new();
+    cancel.cancel();
+    for (name, args) in [
+        ("list_files", json!({})),
+        ("grep", json!({"pattern": "needle"})),
+    ] {
+        let (mut reader, mut prompt) = (Cursor::new(Vec::new()), Vec::new());
+        let mut ctx = ToolCtx {
+            root: &root,
+            mode: WorkMode::Auto,
+            stdin_tty: false,
+            reader: &mut reader,
+            prompt: &mut prompt,
+            shell_timeout: Duration::from_secs(20),
+            cancel: &cancel,
+            protected: &[],
+        };
+        let call = ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            arguments: args.to_string(),
+        };
+        assert_eq!(execute(&mut ctx, &call).unwrap(), "error: cancelled");
+    }
+    let _ = fs::remove_dir_all(&root);
+}

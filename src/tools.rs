@@ -266,7 +266,21 @@ fn edit_file(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String,
     }
 }
 
-fn grep(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
+/// A path the scanner flags would make `check_outbound` block the next request and end the run.
+fn shown_name(name: String) -> String {
+    if crate::scanner::scan(&name).is_empty() {
+        name
+    } else {
+        "[name withheld]".into()
+    }
+}
+
+fn grep(
+    root: &Path,
+    protected: &[PathBuf],
+    args: &Value,
+    cancel: &CancelFlag,
+) -> Result<String, String> {
     let pattern = arg(args, "pattern")?;
     if pattern.is_empty() {
         return Err("pattern is empty".into());
@@ -275,6 +289,9 @@ fn grep(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, Stri
     let mut hits: Vec<String> = Vec::new();
     let mut stack = vec![start];
     while let Some(path) = stack.pop() {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
         if is_protected(protected, &path) {
             continue;
         }
@@ -286,7 +303,7 @@ fn grep(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, Stri
             stack.extend(child_paths(&path).into_iter().rev());
         } else if let Ok(text) = read_text(&path) {
             let rel = path.strip_prefix(root).unwrap_or(&path);
-            let rel = rel.to_string_lossy().replace('\\', "/");
+            let rel = shown_name(rel.to_string_lossy().replace('\\', "/"));
             for (n, line) in text
                 .lines()
                 .enumerate()
@@ -315,7 +332,12 @@ fn escape_controls(name: &str) -> String {
     name.chars().map(escape).collect()
 }
 
-fn list_files(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
+fn list_files(
+    root: &Path,
+    protected: &[PathBuf],
+    args: &Value,
+    cancel: &CancelFlag,
+) -> Result<String, String> {
     let dir = args["path"].as_str().unwrap_or(".");
     let start = resolve(root, protected, dir)?;
     // `child_paths` swallows errors, so a file or missing path would otherwise look empty.
@@ -323,6 +345,9 @@ fn list_files(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String
     let mut files: Vec<String> = Vec::new();
     let mut stack = vec![start];
     while let Some(path) = stack.pop() {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
         if is_protected(protected, &path) {
             continue;
         }
@@ -335,7 +360,7 @@ fn list_files(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String
             let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
             // Separators first: escaping adds backslashes of its own.
             let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
-            files.push(escape_controls(&rel));
+            files.push(shown_name(escape_controls(&rel)));
         }
     }
     Ok(if files.is_empty() {
@@ -391,8 +416,8 @@ pub fn execute(ctx: &mut ToolCtx, call: &ToolCall) -> Result<String, AppError> {
         "read_file" => read_file(ctx.root, ctx.protected, &args),
         "write_file" => write_file(ctx.root, ctx.protected, &args),
         "edit_file" => edit_file(ctx.root, ctx.protected, &args),
-        "grep" => grep(ctx.root, ctx.protected, &args),
-        "list_files" => list_files(ctx.root, ctx.protected, &args),
+        "grep" => grep(ctx.root, ctx.protected, &args, ctx.cancel),
+        "list_files" => list_files(ctx.root, ctx.protected, &args, ctx.cancel),
         "shell" => shell(
             ctx.root,
             ctx.protected,
