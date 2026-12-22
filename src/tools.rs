@@ -29,6 +29,7 @@ const OUTPUT_CAP: usize = 64 * 1024;
 const MAX_GREP_RESULTS: usize = 200;
 const MAX_LINE_CHARS: usize = 300;
 const SKIPPED_DIRS: [&str; 3] = [".git", "target", "node_modules"];
+const EDITED: &str = "edited 1 occurrence";
 
 /// Everything a tool run needs; the reader and prompt are injected so tests need no terminal.
 pub struct ToolCtx<'a> {
@@ -182,17 +183,21 @@ fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 /// Opens first and checks the handle, so a FIFO or device (length 0, blocks forever) is refused
 /// and a file that grows after the check still cannot exceed the cap.
 fn read_text(path: &Path) -> Result<String, String> {
+    read_text_capped(path, READ_CAP as u64)
+}
+
+fn read_text_capped(path: &Path, cap: u64) -> Result<String, String> {
     let io = |e: std::io::Error| format!("cannot read file ({:?})", e.kind());
     let file = fs::File::open(path).map_err(io)?;
     if !file.metadata().map_err(io)?.file_type().is_file() {
         return Err("not a regular file".into());
     }
     let mut bytes = Vec::new();
-    file.take(READ_CAP as u64 + 1)
+    file.take(cap.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(io)?;
-    if bytes.len() > READ_CAP {
-        return Err(format!("file too large (limit {READ_CAP} bytes)"));
+    if bytes.len() as u64 > cap {
+        return Err(format!("file too large (limit {cap} bytes)"));
     }
     String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_owned())
 }
@@ -236,27 +241,31 @@ fn write_atomic_with(
 
 fn write_file(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
     let path = resolve(root, protected, arg(args, "path")?)?;
-    let content = arg(args, "content")?;
+    store(&path, arg(args, "content")?)
+}
+
+fn store(path: &Path, content: &str) -> Result<String, String> {
     let io = |e: std::io::Error| format!("cannot write file ({:?})", e.kind());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(io)?;
     }
-    write_atomic(&path, content).map_err(io)?;
+    write_atomic(path, content).map_err(io)?;
     Ok(format!("wrote {} bytes", content.len()))
+}
+
+fn replace_once(text: &str, old: &str, new: &str) -> Result<String, String> {
+    match text.matches(old).count() {
+        _ if old.is_empty() => Err("old_string is empty".into()),
+        0 => Err("old_string not found".into()),
+        1 => Ok(text.replacen(old, new, 1)),
+        n => Err(format!("old_string occurs {n} times; make it unique")),
+    }
 }
 
 fn edit_file(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
     let path = resolve(root, protected, arg(args, "path")?)?;
     let (old, new) = (arg(args, "old_string")?, arg(args, "new_string")?);
-    let text = read_text(&path)?;
-    match text.matches(old).count() {
-        _ if old.is_empty() => Err("old_string is empty".into()),
-        0 => Err("old_string not found".into()),
-        1 => write_atomic(&path, &text.replacen(old, new, 1))
-            .map(|()| "edited 1 occurrence".to_owned())
-            .map_err(|e| format!("cannot write file ({:?})", e.kind())),
-        n => Err(format!("old_string occurs {n} times; make it unique")),
-    }
+    store(&path, &replace_once(&read_text(&path)?, old, new)?).map(|_| EDITED.to_owned())
 }
 
 fn grep(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
@@ -329,9 +338,12 @@ pub fn execute(ctx: &mut ToolCtx, call: &ToolCall) -> Result<String, AppError> {
             return Ok(format!("error: plan mode forbids {name}"));
         }
         // A shell command can do anything, so no mode skips its approval.
-        let needs_approval = mode == WorkMode::Manual || name == "shell";
-        if needs_approval && !approve(ctx, name, &args)? {
-            return Ok(format!("error: user denied {name}"));
+        if name == "shell" {
+            if !approve(ctx, name, &args)? {
+                return Ok(format!("error: user denied {name}"));
+            }
+        } else if mode == WorkMode::Manual {
+            return approve_change(ctx, name, &args);
         }
     }
     let result = match name {
