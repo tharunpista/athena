@@ -188,9 +188,10 @@ pub(crate) fn shell_invocation() -> String {
     words.join(" ")
 }
 
-/// A workspace file read under the file tools' containment, at most `cap` bytes. `Ok(None)` when
-/// there is no such entry.
-pub(crate) fn read_workspace_file(
+/// A workspace Markdown file read under the file tools' containment, at most `cap` bytes.
+/// `Ok(None)` when there is no such entry. A link is followed only to another `.md` file, so
+/// `AGENTS.md -> .env` is never read.
+pub(crate) fn read_workspace_markdown(
     root: &Path,
     protected: &[PathBuf],
     rel: &str,
@@ -198,18 +199,30 @@ pub(crate) fn read_workspace_file(
 ) -> Result<Option<String>, String> {
     match fs::symlink_metadata(root.join(rel)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        _ => read_capped(&resolve(root, protected, rel)?, cap).map(Some),
+        _ => {
+            let path = resolve(root, protected, rel)?;
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            {
+                return Err(format!("`{rel}` does not resolve to a .md file"));
+            }
+            read_capped(&path, cap).map(Some)
+        }
     }
 }
 
-/// Opens first and checks the handle, so a FIFO or device (length 0, blocks forever) is refused
-/// and a file that grows after the check still cannot exceed the cap.
+/// A FIFO or device (length 0, blocks forever) is refused before the open, which would itself
+/// block on a FIFO, and again on the handle. A file that grows cannot exceed the cap.
 fn read_text(path: &Path) -> Result<String, String> {
     read_capped(path, READ_CAP)
 }
 
 fn read_capped(path: &Path, cap: usize) -> Result<String, String> {
     let io = |e: std::io::Error| format!("cannot read file ({:?})", e.kind());
+    if !fs::metadata(path).map_err(io)?.is_file() {
+        return Err("not a regular file".into());
+    }
     let file = fs::File::open(path).map_err(io)?;
     if !file.metadata().map_err(io)?.file_type().is_file() {
         return Err("not a regular file".into());

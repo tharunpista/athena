@@ -244,6 +244,43 @@ fn unknown_slash_command_reports_on_stderr_without_model_call() {
 }
 
 #[test]
+fn a_skipped_agents_md_is_reported_once_per_session() {
+    let fx = Fixture::new("agentsonce");
+    std::fs::write(fx.dir.join("AGENTS.md"), [0xff]).unwrap();
+    let broker = CredentialBroker::new();
+    let settings = Settings {
+        broker: &broker,
+        root: &fx.dir,
+        mode: WorkMode::Manual,
+        max_turns: 4,
+        dir: &fx.dir,
+        id: "s1",
+        prior: Vec::new(),
+        cancel: &CancelFlag::new(),
+        connect: Some(fx.rig.connect()),
+        model: Some(test_model()),
+    };
+    // The containment check needs the canonical root that `run` passes in.
+    let root = fx.dir.canonicalize().unwrap();
+    let settings = Settings {
+        root: &root,
+        ..settings
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    run_loop(
+        &mut Cursor::new(b"one\ntwo\n".to_vec()),
+        &mut out,
+        &mut err,
+        settings,
+        |_, _, _| Ok(text_turn("ok")),
+        |_, _| Ok("ok".into()),
+    )
+    .unwrap();
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(err.matches("AGENTS.md left out").count(), 1, "{err}");
+}
+
+#[test]
 fn each_turn_sends_a_system_prompt_for_the_current_mode_and_never_saves_it() {
     let fx = Fixture::new("system");
     let broker = CredentialBroker::new();

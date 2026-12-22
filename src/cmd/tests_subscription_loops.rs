@@ -25,6 +25,7 @@ const BASE_URL: &str = "https://127.0.0.1:1/v1";
 const SESSION: &str = "s1";
 
 fn seed(rig: &Rig) {
+    std::fs::write(rig.work.0.join("AGENTS.md"), "Use tabs.").unwrap();
     let ids = (
         AuthProviderId::new("mockprov").unwrap(),
         AccountId::new("work").unwrap(),
@@ -52,7 +53,15 @@ fn assert_prompt_without_tool_rules(rig: &Rig) {
     let prompt = rig.bin.read("prompt.txt").unwrap();
     assert!(prompt.starts_with("system: You are Athena"), "{prompt}");
     assert!(prompt.contains(PROMPT), "{prompt}");
-    assert!(!prompt.contains("Tool rules"), "{prompt}");
+    for absent in [
+        "Tool rules",
+        "Mode:",
+        "shell",
+        "Use tabs.",
+        "project_instructions",
+    ] {
+        assert!(!prompt.contains(absent), "{absent}: {prompt}");
+    }
 }
 
 fn exec(rig: &Rig, seams: &Seams, model: &str) -> (Result<(), AppError>, String) {

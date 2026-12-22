@@ -259,7 +259,12 @@ fn run_agent(
     let stdin = std::io::stdin();
     let (mut reader, mut stderr) = (stdin.lock(), std::io::stderr());
     let protected = protected_dirs(&target.paths);
-    let system = prompt::system_prompt(&root, &protected, target.config.mode, &mut stderr);
+    let system = prompt::system_prompt(
+        &root,
+        &protected,
+        (target.config.mode, std::io::stdin().is_terminal()),
+        (&mut None, &mut stderr),
+    );
     let mut ctx = ToolCtx {
         root: &root,
         mode: target.config.mode,

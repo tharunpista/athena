@@ -1,6 +1,6 @@
 //! Interactive mode: a line-at-a-time chat loop over injected reader and writers.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -83,6 +83,8 @@ struct TurnEnv<'a> {
     id: &'a str,
     cancel: &'a CancelFlag,
     protected: Vec<PathBuf>,
+    /// Why AGENTS.md was last left out, so the notice is not repeated every turn.
+    noticed: RefCell<Option<String>>,
 }
 
 type Io<'a> = (&'a mut dyn BufRead, &'a mut dyn Write, &'a mut dyn Write);
@@ -133,6 +135,7 @@ impl<'a> Loop<'a> {
                 id: settings.id,
                 cancel: settings.cancel,
                 protected,
+                noticed: RefCell::default(),
             },
             transcript: settings.prior,
             connect: settings.connect,
@@ -223,7 +226,12 @@ fn chat_turn(
     (input, out, err): Io,
     (chat, tool): (&mut impl ChatFn, &mut impl ToolFn),
 ) -> Result<(), AppError> {
-    let system = prompt::system_prompt(env.root, &env.protected, env.mode, &mut *err);
+    let system = prompt::system_prompt(
+        env.root,
+        &env.protected,
+        (env.mode, true),
+        (&mut env.noticed.borrow_mut(), &mut *err),
+    );
     // A subscription turn goes to the vendor CLI, which is sent no tools.
     let with_tools = target.route != Route::Credential(AuthType::CliSubscription);
     let mut ctx = ToolCtx {

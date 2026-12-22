@@ -259,7 +259,9 @@ fn agents_md_is_sent_in_the_system_message_and_never_saved() {
         let sent = body["messages"].as_array().unwrap();
         assert_eq!(sent[0]["role"], "system");
         let system = sent[0]["content"].as_str().unwrap();
-        assert!(system.contains("Always answer in French."), "{system}");
+        assert!(system.contains("| Always answer in French."), "{system}");
+        assert!(system.contains("Tool rules"), "{system}");
+        assert!(system.contains("ends the run"), "{system}");
         assert_eq!(sent.iter().filter(|m| m["role"] == "system").count(), 1);
     }
     let mut files = Vec::new();
