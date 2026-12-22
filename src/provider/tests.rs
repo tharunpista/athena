@@ -967,3 +967,11 @@ fn a_model_id_with_control_or_bidi_characters_is_never_listed() {
     assert_eq!(probe_models(&route, None).unwrap(), ["ok/é-1"]);
     handle.join().unwrap();
 }
+
+#[test]
+fn device_login_text_drops_control_and_bidi_characters() {
+    assert_eq!(
+        printable("AB\u{1b}[2J\u{202e}CD\u{2066}\u{9b}-12"),
+        "AB[2JCD-12"
+    );
+}

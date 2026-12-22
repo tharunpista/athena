@@ -666,10 +666,10 @@ fn device_field<'a>(json: &'a serde_json::Value, key: &str) -> Result<&'a str, A
 
 const MAX_PROMPT_FIELD: usize = 200;
 
-/// Server text shown on the terminal: no control characters (blocks ANSI/OSC injection), capped.
+/// Server text shown on the terminal: no control or bidi characters (blocks ANSI/OSC injection), capped.
 fn printable(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !is_hidden(*c))
         .take(MAX_PROMPT_FIELD)
         .collect()
 }
