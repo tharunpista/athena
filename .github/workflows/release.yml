@@ -1,0 +1,24 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: athena-linux-x86_64, bin: athena }
+          - { os: windows-latest, name: athena-windows-x86_64, bin: athena.exe }
+          - { os: macos-latest, name: athena-macos-arm64, bin: athena }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked
+      - shell: bash
+        run: |
+          mkdir out && cp target/release/${{ matrix.bin }} out/${{ matrix.name }}-${{ matrix.bin }}
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
