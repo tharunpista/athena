@@ -16,6 +16,8 @@ const PASSPHRASE: &str = "pass-test-0001";
 const SHORT: Duration = Duration::from_millis(300);
 const PATIENT: Duration = Duration::from_secs(10);
 const VAULT: &str = "credentials.vault";
+/// How far ahead the expiry is set: wide enough that a loaded machine still sets it in the future.
+const EXPIRY_MARGIN: Duration = Duration::from_secs(3);
 
 struct Sandbox {
     root: PathBuf,
@@ -171,7 +173,7 @@ fn an_expired_key_is_refused_before_any_request() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs()
-        + 1;
+        + EXPIRY_MARGIN.as_secs();
     let expire = sb.run(
         &[
             "auth",
@@ -185,7 +187,7 @@ fn an_expired_key_is_refused_before_any_request() {
         &[],
     );
     assert!(expire.status.success(), "{}", text(&expire));
-    std::thread::sleep(Duration::from_secs(2));
+    std::thread::sleep(EXPIRY_MARGIN + Duration::from_secs(1));
 
     let out = exec_openai(&sb);
     assert!(!out.status.success(), "{}", text(&out));

@@ -32,6 +32,7 @@ static CLI: CliAdapter = CliAdapter {
     signin: Some("mockcli login"),
     models: &["mock-*"],
     known: &["mock-a"],
+    login_file: None,
 };
 
 /// A home with a chat mock (the "env-key" server) and a mock official CLI. Provider `ollama`.
@@ -383,6 +384,66 @@ fn a_subscription_is_used_only_when_the_policy_chooses_it() {
         0,
         "the key is not used beside a chosen subscription"
     );
+}
+
+/// Runs the post-`/connect` activation against the mock CLI for provider `ollama`.
+fn activate_after_connect(fx: &Fx, key: bool, active: &mut Option<ActiveModel>) -> String {
+    let (paths, env) = (fx.paths(), env_with(key));
+    let seams = fx.seams();
+    let c = Connect {
+        subscription: Some(&seams),
+        ..connect_for(&paths, fx, &env)
+    };
+    let mut err = Vec::new();
+    connect::activate_first(&CredentialBroker::new(), &c, "ollama", active, &mut err).unwrap();
+    String::from_utf8(err).unwrap()
+}
+
+#[test]
+fn a_connected_subscription_activates_its_first_entitled_model_for_the_session_only() {
+    let fx = Fx::new();
+    fx.subscription(None);
+    fx.mode(&AuthMode::SubscriptionCliOnly);
+    let mut active = None;
+    let said = activate_after_connect(&fx, false, &mut active);
+    let chosen = active.expect("a model was activated");
+    assert_eq!(
+        (chosen.provider.as_str(), chosen.model.as_str()),
+        ("ollama", "mock-a")
+    );
+    assert!(said.contains("active model: ollama/mock-a"), "{said}");
+    assert!(
+        !fx.paths().config_file.exists(),
+        "the saved default was written"
+    );
+
+    let mut kept = Some(fx.active());
+    let said = activate_after_connect(&fx, false, &mut kept);
+    assert_eq!(kept.unwrap().model, "mock-1", "an active model is replaced");
+    assert!(said.is_empty(), "{said}");
+}
+
+#[test]
+fn activation_after_connect_respects_a_policy_that_refuses_the_subscription() {
+    let fx = Fx::new();
+    fx.subscription(None);
+    fx.mode(&AuthMode::ApiKeyOnly);
+    let mut active = None;
+    let said = activate_after_connect(&fx, false, &mut active);
+    assert!(active.is_none(), "a refused model was activated");
+    assert!(said.contains("athena:"), "{said}");
+}
+
+#[test]
+fn connecting_a_subscription_never_selects_a_model_billed_to_an_api_key() {
+    let fx = Fx::new();
+    fx.subscription(None);
+    fx.mode(&AuthMode::parse("preferred", Some("api_key,subscription")).unwrap());
+    let mut active = None;
+    let said = activate_after_connect(&fx, true, &mut active);
+    assert!(active.is_none(), "an API-key route was activated");
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert!(said.contains("api_key"), "{said}");
 }
 
 #[test]

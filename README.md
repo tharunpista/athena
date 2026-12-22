@@ -185,6 +185,9 @@ athena auth subscription connect anthropic personal
 athena auth subscription status
 ```
 
+These commands and `/connect` also accept `claude`, `codex` and `google` for `anthropic`, `openai`
+and `gemini`. `-m` and the policy commands take the provider id only.
+
 The Gemini CLI adapter is not verified: its flags are not confirmed against an installed Gemini CLI.
 
 Browser and device OAuth sign-in for providers that offer it: `athena auth oauth login --help`.
