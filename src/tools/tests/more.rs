@@ -227,3 +227,163 @@ fn a_grandchild_holding_the_pipe_yields_partial_output_that_says_so() {
     assert!(out.contains("partial"), "{out}");
     let _ = fs::remove_dir_all(&root);
 }
+
+fn put(root: &Path, rel: &str) {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "x").unwrap();
+}
+
+#[test]
+fn list_files_is_recursive_sorted_and_skips_build_and_vcs_directories() {
+    let root = workspace("list");
+    for rel in ["src/z.rs", "src/a/b.rs", "b.txt", "a.txt", ".env"] {
+        put(&root, rel);
+    }
+    for rel in [
+        ".git/config",
+        "target/out",
+        "node_modules/m.js",
+        "src/target/t",
+    ] {
+        put(&root, rel);
+    }
+    let all = ".env\na.txt\nb.txt\nsrc/a/b.rs\nsrc/z.rs";
+    assert_eq!(auto(&root, "list_files", json!({})), all);
+    assert_eq!(auto(&root, "list_files", json!({"path": "."})), all);
+    // A subdirectory still yields workspace-relative paths.
+    let sub = auto(&root, "list_files", json!({"path": "src"}));
+    assert_eq!(sub, "src/a/b.rs\nsrc/z.rs");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn list_files_reports_empty_missing_file_and_outside_paths() {
+    let root = workspace("list-errors");
+    assert_eq!(auto(&root, "list_files", json!({})), "no files");
+    fs::create_dir_all(root.join("hollow/inner")).unwrap();
+    assert_eq!(auto(&root, "list_files", json!({})), "no files");
+    put(&root, "f.txt");
+    for path in ["f.txt", "nope", "../", "nope/../.."] {
+        let out = auto(&root, "list_files", json!({"path": path}));
+        assert!(out.starts_with("error:"), "{path}: {out}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn list_files_stops_at_the_cap_and_says_so() {
+    let root = workspace("list-cap");
+    for n in 0..MAX_LIST_ENTRIES {
+        put(&root, &format!("f{n:04}"));
+    }
+    // An empty directory left after the last file must not count as truncation.
+    fs::create_dir(root.join("zz")).unwrap();
+    let out = auto(&root, "list_files", json!({}));
+    assert_eq!(out.lines().count(), MAX_LIST_ENTRIES);
+    assert!(!out.contains("truncated"), "{out}");
+    put(&root, "zz/more");
+    let out = auto(&root, "list_files", json!({}));
+    assert_eq!(out.lines().count(), MAX_LIST_ENTRIES + 1);
+    assert_eq!(out.lines().last(), Some("... truncated at 500 files"));
+    assert!(!out.contains("zz/more"), "{out}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn list_files_escapes_control_characters_in_names() {
+    assert_eq!(
+        escape_controls("a\nb\r\u{1b}\u{2028}é"),
+        "a\\nb\\r\\u{1b}\\u{2028}é"
+    );
+    // Windows rejects C0 characters in names but accepts U+0085, a line break too.
+    let root = workspace("list-escape");
+    put(&root, "a\u{85}b");
+    assert_eq!(auto(&root, "list_files", json!({})), "a\\u{85}b");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn list_files_skips_protected_directories_and_symlinks() {
+    let (root, home) = protected_workspace("list-protected");
+    let outside = workspace("list-link-target");
+    put(&outside, "leak.txt");
+    put(&root, "plain.txt");
+    put(&home, "secret.txt");
+    // Creating a symlink needs a privilege on some Windows setups.
+    let linked = link(&outside, &root.join("out")).is_ok();
+    let guard = [home];
+    let run = |args: serde_json::Value| {
+        let (mut reader, mut prompt) = (Cursor::new(Vec::new()), Vec::new());
+        let mut ctx = ToolCtx {
+            root: &root,
+            mode: WorkMode::Auto,
+            stdin_tty: false,
+            reader: &mut reader,
+            prompt: &mut prompt,
+            shell_timeout: Duration::from_secs(20),
+            cancel: &CancelFlag::new(),
+            protected: &guard,
+        };
+        let call = ToolCall {
+            id: "c".into(),
+            name: "list_files".into(),
+            arguments: args.to_string(),
+        };
+        execute(&mut ctx, &call).unwrap()
+    };
+    assert_eq!(run(json!({})), "plain.txt");
+    assert!(run(json!({"path": "athena-home"})).starts_with("error:"));
+    if linked {
+        assert!(run(json!({"path": "out"})).starts_with("error:"));
+    }
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn list_files_never_prompts_or_reaches_shell_in_any_mode() {
+    let root = workspace("list-noshell");
+    put(&root, "a.txt");
+    let args = json!({"path": ".", "command": "echo x > marker.txt"});
+    for mode in [WorkMode::Manual, WorkMode::Auto, WorkMode::Plan] {
+        for tty in [true, false] {
+            let (out, prompt) = run_with(&root, mode, tty, "y\n", "list_files", args.clone());
+            assert_eq!(out.unwrap(), "a.txt");
+            assert!(prompt.is_empty(), "{prompt}");
+        }
+    }
+    assert!(!root.join("marker.txt").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn list_files_accepts_blank_arguments_and_is_advertised() {
+    let root = workspace("list-blank");
+    let (mut reader, mut prompt) = (Cursor::new(Vec::new()), Vec::new());
+    let mut ctx = ToolCtx {
+        root: &root,
+        mode: WorkMode::Plan,
+        stdin_tty: false,
+        reader: &mut reader,
+        prompt: &mut prompt,
+        shell_timeout: Duration::from_secs(20),
+        cancel: &CancelFlag::new(),
+        protected: &[],
+    };
+    let call = ToolCall {
+        id: "c".into(),
+        name: "list_files".into(),
+        arguments: String::new(),
+    };
+    assert_eq!(execute(&mut ctx, &call).unwrap(), "no files");
+    let schemas = schemas();
+    let tool = schemas
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "list_files")
+        .unwrap();
+    assert_eq!(tool["function"]["parameters"]["required"], json!([]));
+    let _ = fs::remove_dir_all(&root);
+}

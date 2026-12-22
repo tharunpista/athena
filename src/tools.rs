@@ -1,6 +1,6 @@
-//! Core tools (read_file, write_file, edit_file, grep, shell), their workspace containment
-//! and the mode/approval gate. Tool failures are returned as `error: ...` text for the model;
-//! only a blocked approval is a Rust error.
+//! Core tools (read_file, write_file, edit_file, grep, list_files, shell), their workspace
+//! containment and the mode/approval gate. Tool failures are returned as `error: ...` text for
+//! the model; only a blocked approval is a Rust error.
 
 use std::fs;
 use std::io::{BufRead, Read, Write};
@@ -27,6 +27,7 @@ pub const READ_CAP: usize = 256 * 1024;
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(60);
 const OUTPUT_CAP: usize = 64 * 1024;
 const MAX_GREP_RESULTS: usize = 200;
+const MAX_LIST_ENTRIES: usize = 500;
 const MAX_LINE_CHARS: usize = 300;
 const SKIPPED_DIRS: [&str; 3] = [".git", "target", "node_modules"];
 
@@ -76,6 +77,12 @@ pub fn schemas() -> Value {
             "Literal substring search; prints path:line:text.",
             json!({"pattern": string("literal text"), "path": string("optional relative path")}),
             json!(["pattern"])
+        ),
+        tool(
+            "list_files",
+            "List files recursively as workspace-relative paths.",
+            json!({"path": string("optional relative directory")}),
+            json!([])
         ),
         tool(
             "shell",
@@ -297,6 +304,47 @@ fn grep(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, Stri
     })
 }
 
+/// One name per line: control characters and Unicode line breaks cannot forge extra entries.
+fn escape_controls(name: &str) -> String {
+    let escape = |c: char| match c {
+        c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+            c.escape_default().to_string()
+        }
+        c => c.to_string(),
+    };
+    name.chars().map(escape).collect()
+}
+
+fn list_files(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
+    let dir = args["path"].as_str().unwrap_or(".");
+    let start = resolve(root, protected, dir)?;
+    // `child_paths` swallows errors, so a file or missing path would otherwise look empty.
+    fs::read_dir(&start).map_err(|e| format!("cannot list `{dir}` ({:?})", e.kind()))?;
+    let mut files: Vec<String> = Vec::new();
+    let mut stack = vec![start];
+    while let Some(path) = stack.pop() {
+        if is_protected(protected, &path) {
+            continue;
+        }
+        if path.is_dir() {
+            stack.extend(child_paths(&path).into_iter().rev());
+        } else if files.len() == MAX_LIST_ENTRIES {
+            files.push(format!("... truncated at {MAX_LIST_ENTRIES} files"));
+            break;
+        } else {
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+            // Separators first: escaping adds backslashes of its own.
+            let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
+            files.push(escape_controls(&rel));
+        }
+    }
+    Ok(if files.is_empty() {
+        "no files".into()
+    } else {
+        files.join("\n")
+    })
+}
+
 /// Sorted children, skipping symlinks and build/VCS directories.
 fn child_paths(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -317,10 +365,15 @@ fn child_paths(dir: &Path) -> Vec<PathBuf> {
 pub fn execute(ctx: &mut ToolCtx, call: &ToolCall) -> Result<String, AppError> {
     let name = call.name.as_str();
     let mutating = matches!(name, "write_file" | "edit_file" | "shell");
-    if !mutating && !matches!(name, "read_file" | "grep") {
+    if !mutating && !matches!(name, "read_file" | "grep" | "list_files") {
         return Ok(format!("error: unknown tool `{name}`"));
     }
-    let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
+    // No argument is required, and some providers then send none at all.
+    let raw = match call.arguments.trim() {
+        "" if name == "list_files" => "{}",
+        _ => &call.arguments,
+    };
+    let Ok(args) = serde_json::from_str::<Value>(raw) else {
         return Ok("error: arguments are not valid JSON".into());
     };
     let mode = ctx.mode;
@@ -339,13 +392,16 @@ pub fn execute(ctx: &mut ToolCtx, call: &ToolCall) -> Result<String, AppError> {
         "write_file" => write_file(ctx.root, ctx.protected, &args),
         "edit_file" => edit_file(ctx.root, ctx.protected, &args),
         "grep" => grep(ctx.root, ctx.protected, &args),
-        _ => shell(
+        "list_files" => list_files(ctx.root, ctx.protected, &args),
+        "shell" => shell(
             ctx.root,
             ctx.protected,
             &args,
             ctx.shell_timeout,
             ctx.cancel,
         ),
+        // Fail closed: an allowlisted name without an arm must never reach the shell.
+        _ => Err(format!("unknown tool `{name}`")),
     };
     Ok(result.unwrap_or_else(|message| format!("error: {message}")))
 }
