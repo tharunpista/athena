@@ -23,6 +23,10 @@ use crate::tools::{self, ToolCtx};
 
 const MAX_STDIN_PROMPT: u64 = 1024 * 1024;
 
+/// Said when a turn fails after tools ran and none of it can be kept.
+pub(super) const NOTHING_SAVED: &str = "athena: the turn failed and nothing from it was saved; \
+    tools had already run, so any changes already made to files remain";
+
 fn read_prompt(prompt: Option<&str>, caps: TerminalCaps) -> Result<String, AppError> {
     let text = match prompt {
         Some(text) => text.to_owned(),
@@ -177,7 +181,8 @@ pub fn run(
 }
 
 /// Everything `run` does once the target, prompt and session are known: the agent loop, then the
-/// transcript save. Output goes to `stdout`; a subscription turn runs through `seams`.
+/// transcript save, which also keeps the completed steps of a failed run. Output goes to
+/// `stdout`; a subscription turn runs through `seams`.
 pub(super) fn run_prepared(
     target: &Target,
     prompt: &str,
@@ -187,7 +192,20 @@ pub(super) fn run_prepared(
 ) -> Result<(), AppError> {
     let (session_id, outcome) = run_agent(target, prompt, json, session, (stdout, seams))?;
     // Progress is saved first, so a run that hit the turn limit keeps its completed turns.
-    sessions::save_session(&target.paths.sessions_dir, &session_id, &outcome.messages)?;
+    let saved = sessions::save_session(&target.paths.sessions_dir, &session_id, &outcome.messages);
+    if let Some(error) = outcome.failure {
+        // The run's own error decides the exit code; a failed save is reported beside it.
+        let _ = match saved {
+            Ok(()) => writeln!(
+                std::io::stderr(),
+                "athena: the turn failed; completed steps were saved to session {session_id}, \
+                 except any step containing a blocked secret"
+            ),
+            Err(e) => writeln!(std::io::stderr(), "athena: progress not saved: {e}"),
+        };
+        return Err(error);
+    }
+    saved?;
     if outcome.exhausted {
         return Err(AppError::ExhaustedTurns);
     }
@@ -272,6 +290,7 @@ fn run_agent(
     let http = provider::Agents::new(target.config.timeout_secs);
     // One broker for the whole run; every model request in the agent loop goes through it.
     let broker = CredentialBroker::new();
+    let mut tools_ran = false;
     let outcome = agent::run(
         prior,
         prompt,
@@ -282,8 +301,14 @@ fn run_agent(
             let seams = (seams, &tool_schemas);
             model_request(&broker, &http, target, seams, messages, on_delta)
         },
-        |call| tools::execute(&mut ctx, call),
-    )?;
+        |call| tools::execute(&mut ctx, call).inspect(|_| tools_ran = true),
+    )
+    .inspect_err(|e| {
+        let interrupted = cancel.is_cancelled() || matches!(e, AppError::BrokenPipe);
+        if tools_ran && !interrupted {
+            let _ = writeln!(std::io::stderr(), "{NOTHING_SAVED}");
+        }
+    })?;
     Ok((session_id, outcome))
 }
 
