@@ -17,7 +17,11 @@ impl Sandbox {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("athena-acct-{}-{nanos}", std::process::id()));
+        // Two tests can start within one clock tick, so the time alone is not unique.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("athena-acct-{}-{nanos}-{n}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         Self(root)
     }
