@@ -4,6 +4,7 @@ use std::io::Write;
 
 use crate::cli::SessionCommand;
 use crate::config::{process_env, AppPaths};
+use crate::display::escape_json;
 use crate::error::AppError;
 use crate::sessions;
 
@@ -29,7 +30,7 @@ pub fn run(action: &SessionCommand) -> Result<(), AppError> {
             let value = sessions::export_session(&dir, id)?;
             let text = serde_json::to_string_pretty(&value)
                 .map_err(|e| AppError::Runtime(format!("cannot render session: {e}")))?;
-            writeln!(out, "{text}")?;
+            writeln!(out, "{}", escape_json(&text))?;
         }
         SessionCommand::Delete { id } => {
             sessions::delete_session(&dir, id)?;

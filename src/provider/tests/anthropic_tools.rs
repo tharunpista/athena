@@ -301,3 +301,40 @@ fn adjacent_plain_user_messages_join_into_one_text() {
         json!([{"role": "user", "content": "a\n\nb"}])
     );
 }
+
+#[test]
+fn a_transcript_saved_from_a_failed_run_continues_with_the_next_prompt() {
+    let calls = ["c1", "c2"]
+        .map(|id| crate::provider::ToolCall {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        })
+        .to_vec();
+    let mut results = vec![Err(AppError::Runtime("boom".into())), Ok("AAA".to_owned())];
+    let outcome = crate::agent::run(
+        Vec::new(),
+        "go",
+        (3, false),
+        &crate::cancel::CancelFlag::new(),
+        &mut Vec::new(),
+        |_, _| {
+            Ok(crate::provider::ChatTurn {
+                tool_calls: calls.clone(),
+                ..Default::default()
+            })
+        },
+        |_| results.pop().unwrap(),
+    )
+    .unwrap();
+    let mut messages = outcome.messages;
+    messages.push(json!({"role": "user", "content": "next"}));
+    let out = body(&json!(messages)).unwrap();
+    let turns = out["messages"].as_array().unwrap();
+    let roles: Vec<_> = turns.iter().map(|t| t["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["user", "assistant", "user"]);
+    let blocks = turns[2]["content"].as_array().unwrap();
+    assert_eq!(blocks[0]["tool_use_id"], "c1");
+    assert_eq!(blocks[1]["tool_use_id"], "c2");
+    assert_eq!(blocks[2], json!({"type": "text", "text": "next"}));
+}
