@@ -265,6 +265,17 @@ fn interactive_prints_the_redacted_reply_and_saves_the_transcript() {
 }
 
 #[test]
+fn a_subscription_turn_neither_reads_nor_reports_agents_md() {
+    let rig = Rig::new(&Behavior::Reply("ok", 0));
+    seed(&rig);
+    std::fs::write(rig.work.0.join("AGENTS.md"), [0xff]).unwrap();
+    let repl = interactive(&rig, &rig.seams(), "mock-a");
+    repl.result.unwrap();
+    assert!(repl.out.contains("ok"), "{}", repl.out);
+    assert!(!repl.err.contains("AGENTS.md"), "{}", repl.err);
+}
+
+#[test]
 fn interactive_refuses_an_unentitled_model_before_any_process_and_saves_nothing() {
     let rig = Rig::new(&Behavior::Reply("ok", 0));
     seed(&rig);

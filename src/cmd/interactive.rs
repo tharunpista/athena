@@ -231,14 +231,14 @@ fn chat_turn(
     (input, out, err): Io,
     (chat, tool): (&mut impl ChatFn, &mut impl ToolFn),
 ) -> Result<(), AppError> {
+    // A subscription turn goes to the vendor CLI, which is sent no tools.
+    let with_tools = target.route != Route::Credential(AuthType::CliSubscription);
     let system = prompt::system_prompt(
         env.root,
         &env.protected,
-        (env.mode, true),
+        (env.mode, true, with_tools),
         (&mut env.noticed.borrow_mut(), &mut *err),
     );
-    // A subscription turn goes to the vendor CLI, which is sent no tools.
-    let with_tools = target.route != Route::Credential(AuthType::CliSubscription);
     let mut ctx = ToolCtx {
         root: env.root,
         mode: env.mode,
@@ -258,7 +258,7 @@ fn chat_turn(
         env.cancel,
         out,
         |messages, on_delta| {
-            let outbound = system.prepend(messages, with_tools);
+            let outbound = system.prepend(messages)?;
             let (outbound, cut) = context::fit(outbound, context::BUDGET);
             trimmed |= cut;
             chat(target, &outbound, on_delta)
