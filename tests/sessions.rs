@@ -514,3 +514,24 @@ fn a_long_session_sends_stubs_for_old_tool_output_but_saves_all_of_it() {
     assert_eq!(results[0]["content"], a.as_str());
     assert_eq!(results[1]["content"], b.as_str());
 }
+
+#[test]
+fn export_escapes_c1_and_bidi_characters_without_changing_the_values() {
+    let hostile = "a\u{1b}\u{7f}\u{9b}31m\u{202e}\u{2066}é\n";
+    let sb = Sandbox::new("export-escape", 9);
+    let dir = sb.root.join("home").join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let message = json!({"role": "assistant", "content": hostile});
+    fs::write(dir.join("s1.jsonl"), format!("{message}\n")).unwrap();
+    let out = sb.run(&["sessions", "export", "s1"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let shown = text(&out.stdout);
+    assert!(
+        !shown
+            .chars()
+            .any(|c| c != '\n' && (c.is_control() || matches!(c, '\u{202e}' | '\u{2066}'))),
+        "{shown:?}"
+    );
+    let value: Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(value["messages"][0], message);
+}

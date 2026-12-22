@@ -12,6 +12,7 @@ mod cmd;
 mod config;
 mod context;
 mod credentials;
+mod display;
 mod error;
 mod prompt;
 mod provider;
