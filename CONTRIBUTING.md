@@ -14,7 +14,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-CI runs the same three commands on Windows and Linux. A pull request needs all three green.
+CI runs the same three commands on Windows, Linux and macOS. A pull request needs all three systems green.
 
 ## Picking something to work on
 

@@ -207,7 +207,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-CI runs these on Windows and Linux.
+CI runs these on Windows, Linux and macOS.
 
 ## Status
 
