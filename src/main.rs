@@ -33,6 +33,7 @@ fn main() -> ExitCode {
     let caps = cli::TerminalCaps {
         stdin_tty: std::io::stdin().is_terminal(),
         stdout_tty,
+        stderr_tty: std::io::stderr().is_terminal(),
         color: cli::resolve_color(cli.color, stdout_tty, no_color, term_dumb),
     };
     match cmd::dispatch(cli, caps) {

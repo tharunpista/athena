@@ -1,5 +1,6 @@
 //! Interactive mode: a line-at-a-time chat loop over injected reader and writers.
 
+use crate::tools::typeahead::AnswerInput;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -90,7 +91,11 @@ struct TurnEnv<'a> {
     trim_noticed: Cell<bool>,
 }
 
-type Io<'a> = (&'a mut dyn BufRead, &'a mut dyn Write, &'a mut dyn Write);
+type Io<'a> = (
+    &'a mut dyn AnswerInput,
+    &'a mut dyn Write,
+    &'a mut dyn Write,
+);
 
 /// The chat seam: one model request for a turn.
 pub(super) trait ChatFn:
@@ -346,7 +351,7 @@ fn connect_command(
 /// `err`, keeps only its completed tool steps, and the loop goes on. Cancel is seen as soon as
 /// `input` reports it, even while a read is blocked (see `reader::ChannelReader`).
 pub(super) fn run_loop(
-    input: &mut impl BufRead,
+    input: &mut impl AnswerInput,
     out: &mut dyn Write,
     err: &mut dyn Write,
     settings: Settings,
@@ -424,7 +429,7 @@ impl Write for FreshLine<'_> {
 }
 
 fn drive_loop(
-    input: &mut impl BufRead,
+    input: &mut impl AnswerInput,
     out: &mut dyn Write,
     err: &mut dyn Write,
     session: &mut Loop,
