@@ -1,6 +1,6 @@
 //! Interactive mode: a line-at-a-time chat loop over injected reader and writers.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use clap::ValueEnum;
 use serde_json::Value;
 
 use super::auth_subscription::{self, Seams};
-use super::exec::open_session;
+use super::exec::{open_session, NOTHING_SAVED};
 use crate::agent;
 use crate::auth::policy::{Resolved, Route};
 use crate::auth::{AccountId, AuthType};
@@ -18,8 +18,10 @@ use crate::cancel::{self, CancelFlag};
 use crate::catalog::scan;
 use crate::cli::{Cli, ModelRef, WorkMode};
 use crate::config::{self, process_env, AppPaths, Config, Env, ProviderEntry, SecretString};
+use crate::context;
 use crate::credentials;
 use crate::error::AppError;
+use crate::prompt;
 use crate::provider::{self, ChatTurn, ToolCall};
 use crate::scanner;
 use crate::sessions;
@@ -82,6 +84,10 @@ struct TurnEnv<'a> {
     id: &'a str,
     cancel: &'a CancelFlag,
     protected: Vec<PathBuf>,
+    /// Why AGENTS.md was last left out, so the notice is not repeated every turn.
+    noticed: RefCell<Option<String>>,
+    /// Whether this session has already said that old tool output is being cut.
+    trim_noticed: Cell<bool>,
 }
 
 type Io<'a> = (&'a mut dyn BufRead, &'a mut dyn Write, &'a mut dyn Write);
@@ -132,6 +138,8 @@ impl<'a> Loop<'a> {
                 id: settings.id,
                 cancel: settings.cancel,
                 protected,
+                noticed: RefCell::default(),
+                trim_noticed: Cell::new(false),
             },
             transcript: settings.prior,
             connect: settings.connect,
@@ -212,8 +220,9 @@ impl<'a> Loop<'a> {
     }
 }
 
-/// One user line sent to the model. A failed turn is reported on `err` and leaves the saved
-/// transcript untouched; cancel and a closed pipe end the loop.
+/// One user line sent to the model. A failed turn is reported on `err`; its completed tool steps
+/// are saved, and without any the transcript stays untouched. Cancel and a closed pipe end the
+/// loop.
 fn chat_turn(
     env: &TurnEnv,
     target: &ChatTarget,
@@ -222,6 +231,14 @@ fn chat_turn(
     (input, out, err): Io,
     (chat, tool): (&mut impl ChatFn, &mut impl ToolFn),
 ) -> Result<(), AppError> {
+    // A subscription turn goes to the vendor CLI, which is sent no tools.
+    let with_tools = target.route != Route::Credential(AuthType::CliSubscription);
+    let system = prompt::system_prompt(
+        env.root,
+        &env.protected,
+        (env.mode, true, with_tools),
+        (&mut env.noticed.borrow_mut(), &mut *err),
+    );
     let mut ctx = ToolCtx {
         root: env.root,
         mode: env.mode,
@@ -232,18 +249,41 @@ fn chat_turn(
         cancel: env.cancel,
         protected: &env.protected,
     };
+    let mut tools_ran = false;
+    let mut trimmed = false;
     let result = agent::run(
         transcript.clone(),
         text,
         (env.max_turns, false),
         env.cancel,
         out,
-        |messages, on_delta| chat(target, messages, on_delta),
-        |call| tool(&mut ctx, call),
+        |messages, on_delta| {
+            let outbound = system.prepend(messages)?;
+            let (outbound, cut) = context::fit(outbound, context::BUDGET);
+            trimmed |= cut;
+            chat(target, &outbound, on_delta)
+        },
+        |call| tool(&mut ctx, call).inspect(|_| tools_ran = true),
     );
+    if trimmed && !env.trim_noticed.replace(true) {
+        let _ = writeln!(err, "{}", context::NOTICE);
+    }
     match result {
         Ok(outcome) => {
-            sessions::save_session(env.dir, env.id, &outcome.messages)?;
+            let saved = sessions::save_session(env.dir, env.id, &outcome.messages);
+            if let Some(e) = outcome.failure {
+                writeln!(err, "athena: {e}")?;
+                match saved {
+                    Ok(()) => writeln!(
+                        err,
+                        "athena: the turn failed; completed steps were saved, \
+                         except any step containing a blocked secret"
+                    )?,
+                    Err(e) => writeln!(err, "athena: progress not saved: {e}")?,
+                }
+            } else {
+                saved?;
+            }
             *transcript = outcome.messages;
             // The session stays open: the completed turns are saved and the user can carry on.
             if outcome.exhausted {
@@ -251,7 +291,12 @@ fn chat_turn(
             }
         }
         Err(e @ (AppError::BrokenPipe | AppError::Cancelled)) => return Err(e),
-        Err(e) => writeln!(err, "athena: {e}")?,
+        Err(e) => {
+            writeln!(err, "athena: {e}")?;
+            if tools_ran && !env.cancel.is_cancelled() {
+                writeln!(err, "{NOTHING_SAVED}")?;
+            }
+        }
     }
     Ok(())
 }
@@ -292,7 +337,7 @@ fn connect_command(
 
 /// Reads lines from `input` until `/exit`, `/quit` or EOF. The same `input` serves approval
 /// prompts, so an answer is never mistaken for the next user line. A failed turn is reported on
-/// `err`, leaves the saved transcript untouched, and the loop goes on. Cancel is seen as soon as
+/// `err`, keeps only its completed tool steps, and the loop goes on. Cancel is seen as soon as
 /// `input` reports it, even while a read is blocked (see `reader::ChannelReader`).
 pub(super) fn run_loop(
     input: &mut impl BufRead,
