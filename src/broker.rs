@@ -113,7 +113,7 @@ pub struct CredentialBroker {
     fingerprints: Option<FingerprintKey>,
 }
 
-fn route_name(route: Route) -> &'static str {
+pub(crate) fn route_name(route: Route) -> &'static str {
     match route {
         Route::Credential(AuthType::ApiKey) => "api_key",
         Route::Credential(AuthType::OAuth2) => "oauth2",

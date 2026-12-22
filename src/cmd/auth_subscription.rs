@@ -1,6 +1,7 @@
 //! `athena auth subscription` and the chat route for a selected subscription. A subscription is
-//! reached only through the vendor's own signed-in CLI; nothing here reads, stores or prints a
-//! secret, and the CLI's output is never shown except as the redacted reply to a turn.
+//! reached only through the vendor's own signed-in CLI; nothing here reads or stores a secret.
+//! The CLI's output is shown in two cases only, redacted in both: the reply to a turn, and a
+//! bounded excerpt of its stderr in the error when it exits non-zero.
 
 use std::ffi::OsStr;
 use std::io::Write;
@@ -11,8 +12,9 @@ use serde_json::Value;
 
 use super::exec::protected_dirs;
 use crate::auth::subscription::{
-    adapter_for, authorized_turn, inspect_status, resolve_binary, AuthCapabilities, CliAdapter,
-    SubscriptionEntitlement, TurnRequest, ADAPTERS, STATUS_TIMEOUT, TURN_TIMEOUT,
+    adapter_for, authorized_turn, canonical_provider, ensure_login_file, inspect_status,
+    resolve_binary, unsupported_provider, AuthCapabilities, CliAdapter, SubscriptionEntitlement,
+    TurnRequest, ADAPTERS, STATUS_TIMEOUT, TURN_TIMEOUT,
 };
 use crate::auth::{
     AccountId, AuthError, AuthProviderId, AuthStatus, AuthType, CredentialRef, UNKEYED_FINGERPRINT,
@@ -70,7 +72,8 @@ pub fn run(
 }
 
 fn ids(provider: &str, account: &str) -> Result<(AuthProviderId, AccountId), AppError> {
-    Ok((AuthProviderId::new(provider)?, AccountId::new(account)?))
+    let canonical = canonical_provider(provider);
+    Ok((AuthProviderId::new(canonical)?, AccountId::new(account)?))
 }
 
 pub(super) fn run_with(
@@ -133,25 +136,29 @@ pub(super) fn offered<'a>(paths: &AppPaths, seams: &Seams<'a>) -> Vec<&'a CliAda
         .collect()
 }
 
-/// `/connect` for a subscription: records `adapter`'s CLI when it reports a login. When it does
-/// not, the sign-in command is printed for the user to run; Athena never runs it, and nothing is
-/// recorded.
+/// `/connect` for a subscription: records `adapter`'s CLI when it reports a login, and returns
+/// `true` then. When it does not, the sign-in command is printed for the user to run; Athena never
+/// runs it, and nothing is recorded (`false`).
 pub(super) fn connect_cli(
     paths: &AppPaths,
     seams: &Seams,
     adapter: &CliAdapter,
     (out, err): (&mut dyn Write, &mut dyn Write),
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let (provider, account) = ids(adapter.provider, DEFAULT_ACCOUNT)?;
     match connect(paths, seams, (&provider, &account), (None, None), out) {
-        Ok(()) => Ok(writeln!(out, "use: athena -m {provider}/<model>")?),
+        Ok(()) => {
+            writeln!(out, "use: athena -m {provider}/<model>")?;
+            Ok(true)
+        }
         Err(e @ AppError::Config(_)) => {
             writeln!(err, "athena: {e}")?;
             let signin = adapter.signin.unwrap_or(adapter.binary);
-            Ok(writeln!(
+            writeln!(
                 err,
                 "sign in yourself with `{signin}`, then run /connect again"
-            )?)
+            )?;
+            Ok(false)
         }
         Err(e) => Err(e),
     }
@@ -164,12 +171,14 @@ fn connect(
     (plan, expires_at): (Option<&str>, Option<u64>),
     out: &mut (impl Write + ?Sized),
 ) -> Result<(), AppError> {
-    let adapter = adapter_for(seams.adapters, provider)?;
+    let adapter = adapter_for(seams.adapters, provider)
+        .map_err(|_| unsupported_provider(provider.as_str()))?;
     let now = credentials::unix_now()?;
     if expires_at.is_some_and(|t| t <= now) {
         return Err(AuthError::Expired.into());
     }
     let binary = binary_for(paths, seams, adapter)?;
+    ensure_login_file(adapter, &|name| std::env::var(name).ok())?;
     inspect_status(adapter, &binary, STATUS_TIMEOUT, seams.cancel)?;
     let entitlement = SubscriptionEntitlement {
         handle: account.to_string(),
