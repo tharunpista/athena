@@ -89,6 +89,20 @@ fn the_request_body_hoists_system_text_and_requires_max_tokens() {
 }
 
 #[test]
+fn the_built_system_prompt_becomes_the_top_level_system_field() {
+    let prompt = crate::prompt::system_prompt(
+        std::path::Path::new("no-such-workspace"),
+        &[],
+        (crate::cli::WorkMode::Plan, true),
+        (&mut None, &mut Vec::new()),
+    );
+    let sent = prompt.prepend(&json!([{"role": "user", "content": "hi"}]), true);
+    let body = anthropic::request_body("m", &sent, None, 1, false).unwrap();
+    assert!(body["system"].as_str().unwrap().contains("Athena"));
+    assert_eq!(body["messages"], json!([{"role": "user", "content": "hi"}]));
+}
+
+#[test]
 fn unsupported_shapes_are_a_typed_error_not_a_silent_drop() {
     let odd = json!([{"role": "user", "content": [{"type": "text"}]}]);
     assert_eq!(

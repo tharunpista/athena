@@ -279,8 +279,10 @@ fn resume_sends_earlier_messages_and_grows_the_session_to_four() {
     assert_eq!(second.status.code(), Some(0), "{}", text(&second.stderr));
     assert!(bodies[1].to_string().contains("first prompt"));
     let sent = bodies[1]["messages"].as_array().unwrap();
-    assert_eq!(sent.len(), 3);
-    assert_eq!(sent[2]["content"], "again");
+    // The system message, then the two earlier messages and the new prompt.
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[0]["role"], "system");
+    assert_eq!(sent[3]["content"], "again");
     assert_eq!(session_lines(&sb, &id).len(), 4);
     sb.assert_only(&[&session_rel(&id)]);
 }
@@ -414,7 +416,7 @@ fn a_provider_error_after_a_tool_step_saves_the_step_and_can_be_resumed() {
     let bodies = server.join().unwrap();
     let sent = bodies[2]["messages"].as_array().unwrap();
     let roles: Vec<_> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
-    assert_eq!(roles, ["user", "assistant", "tool", "user"]);
+    assert_eq!(roles, ["system", "user", "assistant", "tool", "user"]);
 }
 
 #[test]
