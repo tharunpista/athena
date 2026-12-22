@@ -26,7 +26,7 @@ For anything larger, open an issue first so we can agree on the approach before 
 - One change per pull request, with a clear description of what and why.
 - Add or update tests for behaviour you change.
 - Never commit keys, tokens or vault files. Test fixtures must use obviously fake values.
-- Report security problems through a private GitHub security advisory, not a public issue.
+- Report security problems privately, not in a public issue. See [SECURITY.md](SECURITY.md).
 
 ## License
 

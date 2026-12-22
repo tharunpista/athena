@@ -197,7 +197,8 @@ Browser and device OAuth sign-in for providers that offer it: `athena auth oauth
   you configure yourself.
 - File tools stay inside your project. Shell commands run with credential variables removed.
 
-Report security problems through a private GitHub security advisory, not a public issue.
+Report security problems privately, not in a public issue: [SECURITY.md](SECURITY.md) explains how, and
+what Athena cannot protect you from.
 
 ## Development
 
