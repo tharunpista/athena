@@ -223,6 +223,12 @@ fn unattended_manual_mode_blocks_with_exit_5_and_writes_nothing() {
     server.join().unwrap();
     assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("write_file"));
+    // Both streams are named: a redirected stderr hides the question as surely as a piped stdin.
+    assert!(
+        text(&out.stderr).contains("stdin and stderr"),
+        "{}",
+        text(&out.stderr)
+    );
     assert!(!text(&out.stdout).contains("wrote"));
     sb.assert_only(&[]);
 }
@@ -241,4 +247,16 @@ fn exec_without_prompt_and_empty_stdin_is_a_usage_error() {
     let sb = Sandbox::new("noprompt", 1);
     let out = sb.run(&["--model", "ollama/m", "exec"]);
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+}
+
+/// `run` pipes stderr, so this is also `athena exec ... 2>log` for a run needing no approval.
+#[test]
+fn plan_mode_runs_with_a_redirected_stderr() {
+    let (port, server) = mock_server(vec![write_call(), text_response("planned")]);
+    let sb = Sandbox::new("plan", port);
+    let out = sb.run(&["--model", "ollama/m", "--mode", "plan", "exec", "go"]);
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout).trim(), "planned");
+    sb.assert_only(&[]);
 }

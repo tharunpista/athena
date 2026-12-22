@@ -77,6 +77,8 @@ pub fn no_color_requested(raw: Option<&std::ffi::OsStr>) -> bool {
 pub struct TerminalCaps {
     pub stdin_tty: bool,
     pub stdout_tty: bool,
+    /// Approval questions are printed here, so a redirected stderr cannot approve anything.
+    pub stderr_tty: bool,
     pub color: bool,
 }
 

@@ -3,17 +3,19 @@
 //! only a blocked approval is a Rust error.
 
 use std::fs;
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 mod approval;
 pub(crate) mod process;
 mod shell;
+pub(crate) mod typeahead;
 use approval::*;
 use process::shell;
 use shell::*;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use typeahead::AnswerInput;
 
 use rand::{rngs::OsRng, TryRngCore};
 use serde_json::{json, Value};
@@ -29,14 +31,16 @@ const OUTPUT_CAP: usize = 64 * 1024;
 const MAX_GREP_RESULTS: usize = 200;
 const MAX_LINE_CHARS: usize = 300;
 const SKIPPED_DIRS: [&str; 3] = [".git", "target", "node_modules"];
+const EDITED: &str = "edited 1 occurrence";
 
 /// Everything a tool run needs; the reader and prompt are injected so tests need no terminal.
 pub struct ToolCtx<'a> {
     /// Canonicalized workspace root.
     pub root: &'a Path,
     pub mode: WorkMode,
+    /// Approval can be asked: answers come from a terminal and questions are shown on one.
     pub stdin_tty: bool,
-    pub reader: &'a mut dyn BufRead,
+    pub reader: &'a mut dyn AnswerInput,
     pub prompt: &'a mut dyn Write,
     pub shell_timeout: Duration,
     pub cancel: &'a CancelFlag,
@@ -182,17 +186,46 @@ fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 /// Opens first and checks the handle, so a FIFO or device (length 0, blocks forever) is refused
 /// and a file that grows after the check still cannot exceed the cap.
 fn read_text(path: &Path) -> Result<String, String> {
+    read_checked(path, READ_CAP as u64, |_| Ok(()))
+}
+
+/// Uncapped, for edits: stops at the first NUL byte (binary) or a Ctrl+C.
+fn read_whole(path: &Path, cancel: &CancelFlag) -> Result<String, String> {
+    read_checked(path, u64::MAX, |chunk| {
+        if cancel.is_cancelled() {
+            Err("cancelled")
+        } else if chunk.contains(&0) {
+            Err("binary file (contains NUL bytes)")
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn read_checked(
+    path: &Path,
+    cap: u64,
+    check: impl Fn(&[u8]) -> Result<(), &'static str>,
+) -> Result<String, String> {
     let io = |e: std::io::Error| format!("cannot read file ({:?})", e.kind());
-    let file = fs::File::open(path).map_err(io)?;
+    let mut file = fs::File::open(path).map_err(io)?;
     if !file.metadata().map_err(io)?.file_type().is_file() {
         return Err("not a regular file".into());
     }
     let mut bytes = Vec::new();
-    file.take(READ_CAP as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io)?;
-    if bytes.len() > READ_CAP {
-        return Err(format!("file too large (limit {READ_CAP} bytes)"));
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io(e)),
+        };
+        check(&chunk[..read])?;
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.len() as u64 > cap {
+            return Err(format!("file too large (limit {cap} bytes)"));
+        }
     }
     String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_owned())
 }
@@ -236,27 +269,37 @@ fn write_atomic_with(
 
 fn write_file(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
     let path = resolve(root, protected, arg(args, "path")?)?;
-    let content = arg(args, "content")?;
+    store(&path, arg(args, "content")?)
+}
+
+fn store(path: &Path, content: &str) -> Result<String, String> {
     let io = |e: std::io::Error| format!("cannot write file ({:?})", e.kind());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(io)?;
     }
-    write_atomic(&path, content).map_err(io)?;
+    write_atomic(path, content).map_err(io)?;
     Ok(format!("wrote {} bytes", content.len()))
 }
 
-fn edit_file(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
-    let path = resolve(root, protected, arg(args, "path")?)?;
-    let (old, new) = (arg(args, "old_string")?, arg(args, "new_string")?);
-    let text = read_text(&path)?;
+fn replace_once(text: &str, old: &str, new: &str) -> Result<String, String> {
     match text.matches(old).count() {
         _ if old.is_empty() => Err("old_string is empty".into()),
         0 => Err("old_string not found".into()),
-        1 => write_atomic(&path, &text.replacen(old, new, 1))
-            .map(|()| "edited 1 occurrence".to_owned())
-            .map_err(|e| format!("cannot write file ({:?})", e.kind())),
+        1 => Ok(text.replacen(old, new, 1)),
         n => Err(format!("old_string occurs {n} times; make it unique")),
     }
+}
+
+fn edit_file(
+    root: &Path,
+    protected: &[PathBuf],
+    args: &Value,
+    cancel: &CancelFlag,
+) -> Result<String, String> {
+    let path = resolve(root, protected, arg(args, "path")?)?;
+    let (old, new) = (arg(args, "old_string")?, arg(args, "new_string")?);
+    let edited = replace_once(&read_whole(&path, cancel)?, old, new)?;
+    store(&path, &edited).map(|_| EDITED.to_owned())
 }
 
 fn grep(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String, String> {
@@ -329,15 +372,18 @@ pub fn execute(ctx: &mut ToolCtx, call: &ToolCall) -> Result<String, AppError> {
             return Ok(format!("error: plan mode forbids {name}"));
         }
         // A shell command can do anything, so no mode skips its approval.
-        let needs_approval = mode == WorkMode::Manual || name == "shell";
-        if needs_approval && !approve(ctx, name, &args)? {
-            return Ok(format!("error: user denied {name}"));
+        if name == "shell" {
+            if let Some(why) = approve(ctx, name, &args)? {
+                return Ok(format!("error: {why}"));
+            }
+        } else if mode == WorkMode::Manual {
+            return approve_change(ctx, name, &args);
         }
     }
     let result = match name {
         "read_file" => read_file(ctx.root, ctx.protected, &args),
         "write_file" => write_file(ctx.root, ctx.protected, &args),
-        "edit_file" => edit_file(ctx.root, ctx.protected, &args),
+        "edit_file" => edit_file(ctx.root, ctx.protected, &args, ctx.cancel),
         "grep" => grep(ctx.root, ctx.protected, &args),
         _ => shell(
             ctx.root,

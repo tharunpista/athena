@@ -770,7 +770,9 @@ fn shell_refuses_a_link_that_resolves_into_se_home() {
     let _ = fs::remove_dir_all(&root);
 }
 
+mod diff;
 mod more;
+mod typeahead;
 
 #[test]
 fn auto_mode_refuses_a_shell_call_that_nobody_approved() {

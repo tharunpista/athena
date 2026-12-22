@@ -169,7 +169,7 @@ pub fn run(
     let prompt = read_prompt(prompt, caps)?;
     let session = open_session(cli.resume.as_deref(), &target.paths.sessions_dir)?;
     let cancel = CancelFlag::new();
-    cancel::install(&cancel);
+    cancel::install_with(&cancel, || std::process::exit(130));
     let search_path = std::env::var_os("PATH").unwrap_or_default();
     let seams = Seams::official((&target.cwd, &search_path), &cancel);
     let mut stdout = std::io::stdout().lock();
@@ -254,12 +254,13 @@ fn run_agent(
     let tool_schemas = tools::schemas();
     let cancel = seams.cancel;
     let stdin = std::io::stdin();
-    let (mut reader, mut stderr) = (stdin.lock(), std::io::stderr());
+    let (mut reader, mut stderr) = (std::io::BufReader::new(stdin), std::io::stderr());
     let protected = protected_dirs(&target.paths);
     let mut ctx = ToolCtx {
         root: &root,
         mode: target.config.mode,
-        stdin_tty: std::io::stdin().is_terminal(),
+        // The question goes to stderr: redirected, the user could not see what `y` approves.
+        stdin_tty: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
         reader: &mut reader,
         prompt: &mut stderr,
         shell_timeout: tools::SHELL_TIMEOUT,
