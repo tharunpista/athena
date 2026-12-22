@@ -47,6 +47,14 @@ const ALLOWED_ENV: &[&str] = &[
     "LANG",
     "LC_ALL",
     "TERM",
+    // Where an official CLI keeps its sign-in. Directories only: no key, token or secret variable
+    // is listed, and `ATHENA_*` is never listed.
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GEMINI_CLI_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
 ];
 
 /// Windows variable names are case-insensitive (`Path` is `PATH`); elsewhere they are exact.

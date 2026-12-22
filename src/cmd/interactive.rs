@@ -268,13 +268,16 @@ fn connect_command(
         |a: &ActiveModel, c: &Connect| provider::resolve_base_url(&a.provider, &c.providers).ok();
     let before = active.as_ref().and_then(|a| resolved(a, c));
     let (input, out, err) = io;
-    let deleted = connect::run(
+    let outcome = connect::run(
         broker,
         c,
         (input, out, &mut *err),
         (cancel, active.as_ref()),
     )?;
-    if let Some(gone) = deleted.filter(|g| active.as_ref().is_some_and(|a| &a.provider == g)) {
+    if let Some(gone) = outcome
+        .deleted
+        .filter(|g| active.as_ref().is_some_and(|a| &a.provider == g))
+    {
         *active = None;
         config::clear_default_model_of(&c.paths.config_file, &gone)?;
         writeln!(
@@ -286,6 +289,9 @@ fn connect_command(
         if let Some(url) = resolved(a, c).filter(|u| Some(u) != before.as_ref()) {
             a.base_url = url;
         }
+    }
+    if let Some(provider) = outcome.connected {
+        connect::activate_first(broker, c, &provider, active, &mut *err)?;
     }
     Ok(())
 }
