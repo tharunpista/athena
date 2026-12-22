@@ -2150,3 +2150,42 @@ fn a_rejected_request_says_nothing_was_saved_and_file_changes_remain() {
         o.stderr
     );
 }
+
+#[test]
+fn ctrl_c_surfacing_as_another_error_adds_no_failed_turn_warning() {
+    let fx = Fixture::new("cancel-warning");
+    let broker = CredentialBroker::new();
+    let cancel = CancelFlag::new();
+    let settings = Settings {
+        broker: &broker,
+        root: &fx.dir,
+        mode: WorkMode::Auto,
+        max_turns: 4,
+        dir: &fx.dir,
+        id: "s1",
+        prior: Vec::new(),
+        cancel: &cancel,
+        connect: Some(fx.rig.connect()),
+        model: Some(test_model()),
+    };
+    let mut turns = VecDeque::from(tool_then_text("read_file", "{}"));
+    turns[1] = Err(AppError::Runtime("boom".into()));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let result = run_loop(
+        &mut Cursor::new(b"one\n".to_vec()),
+        &mut out,
+        &mut err,
+        settings,
+        |_, _, _| {
+            let turn = turns.pop_front().expect("scripted turn");
+            if turn.is_err() {
+                cancel.cancel();
+            }
+            turn
+        },
+        |_, _| Ok("ok".into()),
+    );
+    assert!(matches!(result, Err(AppError::Cancelled)), "{result:?}");
+    let err = String::from_utf8(err).unwrap();
+    assert!(!err.contains("nothing from it was saved"), "{err}");
+}

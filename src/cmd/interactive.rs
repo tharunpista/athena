@@ -268,7 +268,7 @@ fn chat_turn(
         Err(e @ (AppError::BrokenPipe | AppError::Cancelled)) => return Err(e),
         Err(e) => {
             writeln!(err, "athena: {e}")?;
-            if tools_ran {
+            if tools_ran && !env.cancel.is_cancelled() {
                 writeln!(err, "{NOTHING_SAVED}")?;
             }
         }
