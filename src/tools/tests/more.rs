@@ -310,8 +310,7 @@ fn list_files_skips_protected_directories_and_symlinks() {
     put(&outside, "leak.txt");
     put(&root, "plain.txt");
     put(&home, "secret.txt");
-    // Creating a symlink needs a privilege on some Windows setups.
-    let linked = link(&outside, &root.join("out")).is_ok();
+    dir_link(&outside, &root.join("out"));
     let guard = [home];
     let run = |args: serde_json::Value| {
         let (mut reader, mut prompt) = (Cursor::new(Vec::new()), Vec::new());
@@ -334,9 +333,7 @@ fn list_files_skips_protected_directories_and_symlinks() {
     };
     assert_eq!(run(json!({})), "plain.txt");
     assert!(run(json!({"path": "athena-home"})).starts_with("error:"));
-    if linked {
-        assert!(run(json!({"path": "out"})).starts_with("error:"));
-    }
+    assert!(run(json!({"path": "out"})).starts_with("error:"));
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&outside);
 }
@@ -433,6 +430,102 @@ fn a_cancelled_run_stops_the_list_files_and_grep_walks() {
             arguments: args.to_string(),
         };
         assert_eq!(execute(&mut ctx, &call).unwrap(), "error: cancelled");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A junction on Windows, which unlike a symlink needs no privilege.
+fn dir_link(target: &Path, at: &Path) {
+    #[cfg(windows)]
+    {
+        // `mklink` does not understand the `\\?\` prefix of canonical paths.
+        let plain = |p: &Path| p.to_str().unwrap().trim_start_matches(r"\\?\").to_owned();
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J", &plain(at), &plain(target)])
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, at).unwrap();
+}
+
+#[test]
+fn list_files_refuses_to_start_inside_skipped_directories_but_grep_does_not() {
+    // The workspace itself may sit under a folder with a skipped name.
+    let root = workspace("list-skipped").join("target");
+    put(&root, "target/out.txt");
+    put(&root, ".git/config");
+    put(&root, "Node_Modules/pkg/m.js");
+    put(&root, "src/target/t");
+    put(&root, "src/a.rs");
+    let mut refused = vec!["target", ".git", "src/target", "./src/../target"];
+    if cfg!(windows) {
+        refused.extend(["TARGET", "node_modules/pkg", ".GIT"]);
+    }
+    for path in refused {
+        let out = auto(&root, "list_files", json!({"path": path}));
+        assert!(
+            out.starts_with("error:") && out.contains("not listed"),
+            "{path}: {out}"
+        );
+    }
+    let src = auto(&root, "list_files", json!({"path": "src"}));
+    assert_eq!(src, "src/a.rs");
+    let found = auto(&root, "grep", json!({"pattern": "x", "path": "target"}));
+    assert_eq!(found, "target/out.txt:1:x");
+    let _ = fs::remove_dir_all(root.parent().unwrap());
+}
+
+#[test]
+fn grep_escapes_line_breaks_in_file_names() {
+    let root = workspace("grep-escape");
+    put(&root, "a\u{2028}b");
+    let found = auto(&root, "grep", json!({"pattern": "x"}));
+    assert_eq!(found, "a\\u{2028}b:1:x");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn list_files_withholds_names_that_only_trip_the_scanner_together() {
+    let root = workspace("list-joined");
+    let first = "1/aws_secret_access_key";
+    let second = format!("={}", "a".repeat(40));
+    for name in [first, &second] {
+        assert!(crate::scanner::scan(name).is_empty(), "{name}");
+    }
+    let joined = format!("{first}\n{second}");
+    assert!(
+        !crate::scanner::scan(&joined).is_empty(),
+        "fixture must trip"
+    );
+    put(&root, first);
+    put(&root, &second);
+    put(&root, "z.txt");
+    let out = auto(&root, "list_files", json!({}));
+    assert_eq!(out, format!("{first}\n[name withheld]\nz.txt"));
+    assert!(crate::scanner::check_outbound(&json!([out])).is_ok());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cancelling_mid_walk_stops_reading_a_large_directory() {
+    let root = workspace("walk-mid-cancel");
+    for n in 0..50 {
+        put(&root, &format!("f{n}"));
+    }
+    type Walk = fn(&Path, &[PathBuf], &Value, &dyn Fn() -> bool) -> Result<String, String>;
+    for walk in [list_files as Walk, grep as Walk] {
+        let polls = std::cell::Cell::new(0);
+        // Cancels on the third poll: after the walk began, while the folder is being read.
+        let cancelled = || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 3
+        };
+        let out = walk(&root, &[], &json!({"pattern": "x"}), &cancelled);
+        assert_eq!(out, Err("cancelled".to_owned()));
+        assert_eq!(polls.get(), 3, "kept reading after cancel");
     }
     let _ = fs::remove_dir_all(&root);
 }

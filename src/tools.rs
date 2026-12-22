@@ -266,20 +266,45 @@ fn edit_file(root: &Path, protected: &[PathBuf], args: &Value) -> Result<String,
     }
 }
 
+const WITHHELD: &str = "[name withheld]";
+
 /// A path the scanner flags would make `check_outbound` block the next request and end the run.
 fn shown_name(name: String) -> String {
     if crate::scanner::scan(&name).is_empty() {
         name
     } else {
-        "[name withheld]".into()
+        WITHHELD.into()
     }
+}
+
+/// Joins listed names, withholding any that only trip the scanner next to their neighbours.
+fn join_names(names: &[String]) -> String {
+    let joined = names.join("\n");
+    let findings = crate::scanner::scan(&joined);
+    if findings.is_empty() {
+        return joined;
+    }
+    let mut start = 0;
+    let shown = names.iter().map(|name| {
+        let line = start..start + name.len();
+        start = line.end + 1;
+        let hit = findings
+            .iter()
+            .any(|f| f.span.start < line.end && line.start < f.span.end);
+        if hit {
+            WITHHELD
+        } else {
+            name.as_str()
+        }
+    });
+    shown.collect::<Vec<_>>().join("\n")
 }
 
 fn grep(
     root: &Path,
     protected: &[PathBuf],
     args: &Value,
-    cancel: &CancelFlag,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     let pattern = arg(args, "pattern")?;
     if pattern.is_empty() {
@@ -289,7 +314,7 @@ fn grep(
     let mut hits: Vec<String> = Vec::new();
     let mut stack = vec![start];
     while let Some(path) = stack.pop() {
-        if cancel.is_cancelled() {
+        if cancelled() {
             return Err("cancelled".into());
         }
         if is_protected(protected, &path) {
@@ -300,10 +325,10 @@ fn grep(
             break;
         }
         if path.is_dir() {
-            stack.extend(child_paths(&path).into_iter().rev());
+            stack.extend(child_paths(&path, cancelled)?.into_iter().rev());
         } else if let Ok(text) = read_text(&path) {
             let rel = path.strip_prefix(root).unwrap_or(&path);
-            let rel = shown_name(rel.to_string_lossy().replace('\\', "/"));
+            let rel = shown_name(escape_controls(&rel.to_string_lossy().replace('\\', "/")));
             for (n, line) in text
                 .lines()
                 .enumerate()
@@ -336,23 +361,44 @@ fn list_files(
     root: &Path,
     protected: &[PathBuf],
     args: &Value,
-    cancel: &CancelFlag,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     let dir = args["path"].as_str().unwrap_or(".");
     let start = resolve(root, protected, dir)?;
+    let skipped = |part: Component| {
+        let part = part.as_os_str();
+        SKIPPED_DIRS.iter().any(|s| {
+            if cfg!(windows) {
+                part.eq_ignore_ascii_case(s)
+            } else {
+                part == *s
+            }
+        })
+    };
+    // Checked after resolving, so `..` and links cannot disguise where the walk starts.
+    if start
+        .strip_prefix(root)
+        .unwrap_or(&start)
+        .components()
+        .any(skipped)
+    {
+        return Err(format!(
+            "`{dir}` is not listed: .git, target and node_modules are skipped"
+        ));
+    }
     // `child_paths` swallows errors, so a file or missing path would otherwise look empty.
     fs::read_dir(&start).map_err(|e| format!("cannot list `{dir}` ({:?})", e.kind()))?;
     let mut files: Vec<String> = Vec::new();
     let mut stack = vec![start];
     while let Some(path) = stack.pop() {
-        if cancel.is_cancelled() {
+        if cancelled() {
             return Err("cancelled".into());
         }
         if is_protected(protected, &path) {
             continue;
         }
         if path.is_dir() {
-            stack.extend(child_paths(&path).into_iter().rev());
+            stack.extend(child_paths(&path, cancelled)?.into_iter().rev());
         } else if files.len() == MAX_LIST_ENTRIES {
             files.push(format!("... truncated at {MAX_LIST_ENTRIES} files"));
             break;
@@ -366,23 +412,32 @@ fn list_files(
     Ok(if files.is_empty() {
         "no files".into()
     } else {
-        files.join("\n")
+        join_names(&files)
     })
 }
 
-/// Sorted children, skipping symlinks and build/VCS directories.
-fn child_paths(dir: &Path) -> Vec<PathBuf> {
+/// Sorted children, skipping symlinks and build/VCS directories. Polls `cancelled` per entry, so a
+/// huge directory cannot hold off Ctrl+C.
+fn child_paths(dir: &Path, cancelled: &dyn Fn() -> bool) -> Result<Vec<PathBuf>, String> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
+    let mut stopped = false;
     let mut paths: Vec<PathBuf> = entries
+        .take_while(|_| {
+            stopped = cancelled();
+            !stopped
+        })
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
         .filter(|e| !SKIPPED_DIRS.iter().any(|s| e.file_name() == *s))
         .map(|e| e.path())
         .collect();
+    if stopped {
+        return Err("cancelled".into());
+    }
     paths.sort();
-    paths
+    Ok(paths)
 }
 
 /// Runs one tool call through the mode gate. Tool failures come back as `error: ...` text;
@@ -416,8 +471,12 @@ pub fn execute(ctx: &mut ToolCtx, call: &ToolCall) -> Result<String, AppError> {
         "read_file" => read_file(ctx.root, ctx.protected, &args),
         "write_file" => write_file(ctx.root, ctx.protected, &args),
         "edit_file" => edit_file(ctx.root, ctx.protected, &args),
-        "grep" => grep(ctx.root, ctx.protected, &args, ctx.cancel),
-        "list_files" => list_files(ctx.root, ctx.protected, &args, ctx.cancel),
+        "grep" => grep(ctx.root, ctx.protected, &args, &|| {
+            ctx.cancel.is_cancelled()
+        }),
+        "list_files" => list_files(ctx.root, ctx.protected, &args, &|| {
+            ctx.cancel.is_cancelled()
+        }),
         "shell" => shell(
             ctx.root,
             ctx.protected,
