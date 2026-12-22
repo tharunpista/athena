@@ -61,7 +61,7 @@ impl Drop for Tmp {
 pub(crate) enum Behavior {
     /// Records its call, environment and stdin, prints `text` and exits with `code`.
     Reply(&'static str, u8),
-    /// Records its call, sleeps about two seconds, then writes `finished.txt`.
+    /// Records its call, sleeps about six seconds, then writes `finished.txt`.
     Sleep,
     /// Records its call, then prints far more than the output cap and never stops.
     Flood,
@@ -85,7 +85,7 @@ fn script(behavior: &Behavior) -> (String, &'static str) {
             "{record}set > \"%~dp0env.txt\"\r\nfindstr \"^\" > \"%~dp0prompt.txt\"\r\necho {text}\r\nexit /b {code}\r\n"
         ),
         Behavior::Sleep => {
-            format!("{record}ping -n 3 127.0.0.1 >nul\r\necho done > \"%~dp0finished.txt\"\r\n")
+            format!("{record}ping -n 7 127.0.0.1 >nul\r\necho done > \"%~dp0finished.txt\"\r\n")
         }
         Behavior::Flood => format!(
             "{record}set \"line={}\"\r\n:l\r\necho %line%\r\ngoto l\r\n",
@@ -107,7 +107,7 @@ fn script(behavior: &Behavior) -> (String, &'static str) {
         Behavior::Reply(text, code) => format!(
             "{record}env > \"$d/env.txt\"\ncat > \"$d/prompt.txt\"\necho {text}\nexit {code}\n"
         ),
-        Behavior::Sleep => format!("{record}sleep 2\necho done > \"$d/finished.txt\"\n"),
+        Behavior::Sleep => format!("{record}sleep 6\necho done > \"$d/finished.txt\"\n"),
         Behavior::Flood => format!("{record}exec yes {}\n", "a".repeat(FLOOD_LINE_LEN)),
         Behavior::FloodThenExit => {
             format!("{record}yes {} | head -n 400\n", "a".repeat(FLOOD_LINE_LEN))
@@ -470,7 +470,7 @@ fn installed_claude_and_codex_report_logged_out_in_an_empty_home() {
 }
 
 pub(crate) fn assert_killed(dir: &Tmp) {
-    std::thread::sleep(Duration::from_millis(2800));
+    std::thread::sleep(Duration::from_millis(6800));
     assert!(
         dir.read("finished.txt").is_none(),
         "the child outlived the run"
@@ -577,7 +577,7 @@ fn cancellation_returns_within_a_bound_of_the_signal() {
     handle.join().unwrap();
     assert!(matches!(err, AppError::Cancelled));
     let signalled = tripped.lock().unwrap().expect("signalled");
-    assert!(returned.duration_since(signalled) < Duration::from_secs(3));
+    assert!(returned.duration_since(signalled) < Duration::from_secs(5));
 }
 
 #[test]
